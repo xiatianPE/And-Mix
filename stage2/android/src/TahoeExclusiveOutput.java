@@ -1484,6 +1484,11 @@ public final class TahoeExclusiveOutput {
         if (prevGain < 0.999f) {
             emit("tahoe-exclusive-promote restoredGain=1.0 prevGain=" + prevGain);
         }
+        emit("tahoe-exclusive-health event=promote uacOpen=" + uacOutput.isOpen()
+                + " uacPlayed=" + (uacOutput.isOpen() ? uacOutput.playedFrames() : -1L)
+                + " laneGain=" + (lane != null ? lane.gain : -1f)
+                + " swGain=" + String.format(java.util.Locale.US, "%.4f", volume.targetGain())
+                + " hwActive=" + hardwareVolumeActive);
         mixer.wakeSecondaryWriters();
     }
 

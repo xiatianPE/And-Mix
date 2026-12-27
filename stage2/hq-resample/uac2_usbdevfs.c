@@ -464,15 +464,24 @@ static void *iso_thread_main(void *arg) {
                 active_urbs++;
             }
         } else {
+            int n_pkts = reaped->number_of_packets;
+            int pkt_errors = 0;
+            int first_pkt_err = 0;
+            for (int i = 0; i < n_pkts; i++) {
+                if (reaped->iso_frame_desc[i].status != 0) {
+                    pkt_errors++;
+                    if (first_pkt_err == 0) {
+                        first_pkt_err = (int)reaped->iso_frame_desc[i].status;
+                    }
+                }
+            }
             int urb_failed = (reaped->status != 0)
-                    || (reaped->number_of_packets > 0
-                        && reaped->error_count >= reaped->number_of_packets);
+                    || (n_pkts > 0 && (reaped->error_count >= n_pkts || pkt_errors >= n_pkts));
             if (urb_failed) {
                 s->consecutive_err_urbs++;
                 if (s->consecutive_err_urbs >= NUM_OUT_URBS * 2) {
-                    int err_code = reaped->status != 0
-                            ? (reaped->status < 0 ? -reaped->status : reaped->status)
-                            : EIO;
+                    int raw_err = reaped->status != 0 ? reaped->status : first_pkt_err;
+                    int err_code = raw_err != 0 ? (raw_err < 0 ? -raw_err : raw_err) : EIO;
                     s->fatal_error = err_code;
                     s->stop = 1;
                     break;

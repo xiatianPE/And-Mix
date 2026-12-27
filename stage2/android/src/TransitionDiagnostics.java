@@ -547,10 +547,16 @@ public final class TransitionDiagnostics extends XposedModule {
         Boolean genre(TahoePolicySelector.Algorithm algorithm, boolean core27) {
             // 25G83 0x27ece3810 rejects absent genres on all 4 strategies;
             // 26B131 0x2dccda940 allows absent genres on mode=1 (Fallback) only.
-            boolean leadAbsent = "genre-not-observed".equals(leadGenreStatus)
-                    || "no-genre-ids".equals(leadGenreStatus);
-            boolean followAbsent = "genre-not-observed".equals(followGenreStatus)
-                    || "no-genre-ids".equals(followGenreStatus);
+            // Treat "genre-not-observed" as PENDING (null) while that track's
+            // Flex/Catalog fetch has not yet delivered structure/loudness; once
+            // "no-genre-ids" is observed or both analysis inputs are already
+            // present without genres, treat as absent so gating never hangs.
+            boolean leadAbsent = "no-genre-ids".equals(leadGenreStatus)
+                    || ("genre-not-observed".equals(leadGenreStatus)
+                        && Boolean.TRUE.equals(leadStructure) && Boolean.TRUE.equals(leadLoudness));
+            boolean followAbsent = "no-genre-ids".equals(followGenreStatus)
+                    || ("genre-not-observed".equals(followGenreStatus)
+                        && Boolean.TRUE.equals(followStructure) && Boolean.TRUE.equals(followLoudness));
             if (leadGenre == null && !leadAbsent) return null;
             if (followGenre == null && !followAbsent) return null;
             if (leadGenre == null || followGenre == null) {
@@ -1492,11 +1498,23 @@ public final class TransitionDiagnostics extends XposedModule {
         return 0;
     }
 
+    private static boolean sameSongItem(Object a, Object b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        try {
+            String sa = reflectString(a, "getSubscriptionStoreId");
+            String sb = reflectString(b, "getSubscriptionStoreId");
+            return sa != null && !sa.isEmpty() && sa.equals(sb);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
     private boolean windowMatches(NativeWindow window, Object control, Object outgoing, Object incoming,
                                   Method periodItem) {
         try {
-            return window.leadItem() == periodItem.invoke(control, outgoing)
-                    && window.followItem() == periodItem.invoke(control, incoming);
+            return sameSongItem(window.leadItem(), periodItem.invoke(control, outgoing))
+                    && sameSongItem(window.followItem(), periodItem.invoke(control, incoming));
         } catch (ReflectiveOperationException | RuntimeException failure) {
             return false;
         }
@@ -1506,7 +1524,9 @@ public final class TransitionDiagnostics extends XposedModule {
                                         boolean incoming, Method periodItem) {
         try {
             Object item = periodItem.invoke(control, holder);
-            return incoming ? window.followItem() == item : window.leadItem() == item;
+            return incoming
+                    ? sameSongItem(window.followItem(), item)
+                    : sameSongItem(window.leadItem(), item);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             return false;
         }
@@ -3727,6 +3747,12 @@ public final class TransitionDiagnostics extends XposedModule {
                                                 persistFlexLocalData(catalogId, ".json", bytes);
                                             } else if ((parsedMask & 2) != 0) {
                                                 persistFlexLocalData(catalogId, "_meta.json", bytes);
+                                            }
+                                            if ((target.contains("include=raw-genres") || target.contains("include=genres"))
+                                                    && catalogGenresBySong.get(catalogId) == null) {
+                                                catalogGenresBySong.put(catalogId,
+                                                        new CatalogGenres(List.of(), List.of(), true));
+                                                refreshCandidatePairInputs(catalogId, null);
                                             }
                                         }
                                         responseComplete = true;
@@ -7962,29 +7988,34 @@ public final class TransitionDiagnostics extends XposedModule {
         }
         TahoeTransitionPlan plan = frozenPlan;
         String planSource = "frozen";
+        Object leadItemObj;
+        Object followItemObj;
         int leadItemId;
         int followItemId;
         try {
-            leadItemId = id(periodItem.invoke(control, outgoing));
-            followItemId = id(periodItem.invoke(control, incoming));
+            leadItemObj = periodItem.invoke(control, outgoing);
+            followItemObj = periodItem.invoke(control, incoming);
+            leadItemId = id(leadItemObj);
+            followItemId = id(followItemObj);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             emit("tahoe-lane-arm-skip reason=item-id-unavailable");
             return;
         }
         boolean frozenPairMatches = plan != null
                 && plan.lead() == leadItemId && plan.follow() == followItemId;
+        boolean matchedByStoreId = false;
         if (plan == null || !frozenPairMatches
                 || (plan.algorithm() != TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && plan.algorithm() != TahoePolicySelector.Algorithm.SMART)) {
             // A prepareInternal can clear frozenPlan while the native window
-            // already carries the 25G83 plan. Use that same plan object so the
-            // window bridge and the lane DSP never disagree. Never fall back to
-            // a frozen plan that belongs to a different song pair.
+            // already carries the 25G83 plan, or Apple Music may wrap the same
+            // queued song in a new PlayerMediaItem instance (same storeId).
             NativeWindow window;
             synchronized (NATIVE_WINDOWS) { window = NATIVE_WINDOWS.get(control); }
             if (window != null && windowMatches(window, control, outgoing, incoming, periodItem)) {
                 plan = window.plan();
                 planSource = "native-window";
+                matchedByStoreId = true;
             }
         }
         if (plan == null || (plan.algorithm() != TahoePolicySelector.Algorithm.BEAT_MATCHED
@@ -7992,10 +8023,15 @@ public final class TransitionDiagnostics extends XposedModule {
             emit("tahoe-lane-arm-skip reason=no-plan");
             return;
         }
-        if (plan.lead() != leadItemId || plan.follow() != followItemId) {
+        if (!matchedByStoreId && (plan.lead() != leadItemId || plan.follow() != followItemId)) {
             emit("tahoe-lane-arm-skip reason=plan-pair-mismatch planLead=" + plan.lead()
                     + " planFollow=" + plan.follow() + " lead=" + leadItemId
                     + " follow=" + followItemId);
+            // Queue was edited/reordered to a genuinely different song: clear the
+            // stale native window and pre-armed outgoing DSP so the old plan's
+            // early fade/filter does not corrupt the new song transition.
+            clearNativeWindowInHost(control);
+            disarmPreArmedOutgoingLane(control, outgoing);
             return;
         }
         if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
