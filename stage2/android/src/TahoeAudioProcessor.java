@@ -162,6 +162,12 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                             + " endFrame=" + processor.smart.endFrame()
                             + " tailEndFrame=" + processor.smart.tailEndFrame());
                 } else if (processor.holdsIncomingPitchTail()) {
+                    // C26-11: keep the incoming pitch stretcher/ratePlan to finish draining
+                    // smoothly, but immediately neutralise Core 26/27 filters & bypass.
+                    stage.reset();
+                    processor.dsp27Arm = null;
+                    processor.dsp27ActiveFrames = 0L;
+                    processor.resetGraphBypass();
                     processor.clearEffects(false, true, true);
                     processor.emit("tahoe-pitch-tail-arm serial=" + processor.serial
                             + " rate=" + processor.playbackRate);
@@ -206,7 +212,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
     private boolean active;
     private boolean ended;
     private TahoeLaneDsp dsp;
-    private record Dsp27Arm(TahoeTransitionPlan plan, int lane, TahoeDsp27 dsp,
+    private record Dsp27Arm(TahoeTransitionPlan plan, int lane, TahoeDsp27.MultiChannel dsp,
                             double startSec, double endSec) {}
     private volatile Dsp27Arm dsp27Arm;
     private long dsp27ActiveFrames = 0L;
@@ -227,7 +233,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
     private volatile java.util.function.IntConsumer exclusivePrerollSink;
     private byte[] rawScratch = new byte[16384];
     private float[] decodeScratch = new float[8192];
-    private int lane = -1;
+    private volatile int lane = -1;
     private boolean firstHitLogged;
     private boolean prerollApplied;
     private double prerollArmedRate = Double.NaN;
@@ -651,7 +657,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         }
         int rate = outRate;
         int ch = channels;
-        if (rate > 0 && (ch == 1 || ch == 2)
+        if (rate > 0 && ch >= 1 && ch <= TahoeAudioQuality.MAX_CHANNELS
                 && (preallocatedPitch == null || preallocatedPitchRate != rate
                     || preallocatedPitchChannels != ch)) {
             try {
@@ -699,10 +705,11 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         dsp27Arm = null;
         dsp27ActiveFrames = 0L;
         var ramps = plan.dspRecipe27().ramps(lane);
-        if (ramps.isEmpty() || !active || outRate <= 0 || channels != 2) return;
-        TahoeDsp27 dsp27;
+        if (ramps.isEmpty() || !active || outRate <= 0
+                || channels < 1 || channels > TahoeAudioQuality.MAX_CHANNELS) return;
+        TahoeDsp27.MultiChannel dsp27;
         try {
-            dsp27 = new TahoeDsp27(outRate, ramps);
+            dsp27 = new TahoeDsp27.MultiChannel(outRate, channels, ramps);
         } catch (RuntimeException failure) {
             emit("tahoe-dsp27-arm-skip serial=" + serial + " reason=" + failure.getClass().getSimpleName());
             return;
@@ -713,7 +720,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         dsp27LastLiveLogMs = 0L;
         graphBypass.enable();
         dsp27Arm = new Dsp27Arm(plan, lane, dsp27, startSec, endSec);
-        emit("tahoe-dsp27-armed serial=" + serial + " ramps=" + ramps.size()
+        emit("tahoe-dsp27-armed serial=" + serial + " channels=" + channels + " ramps=" + ramps.size()
                 + " window=" + fmt(startSec) + "-" + fmt(endSec));
     }
 
@@ -730,7 +737,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
     }
 
     private boolean canProcessDsp27() {
-        return active && channels == 2 && !graphBypass.bypassed();
+        return active && channels >= 1 && channels <= TahoeAudioQuality.MAX_CHANNELS && !graphBypass.bypassed();
     }
 
     /** Unbinds the lane plan when a transition is replaced or ends. */
@@ -798,6 +805,9 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         startCompensated = false;
         transitionOriginNs = 0;
         if (!keepLeadAnchor) {
+            if (!keepPitch && !keepSmartTail && !keepRatePlan) {
+                lane = -1;
+            }
             leadTrackRef = null;
             leadTransitionStartOutFrame = 0;
             leadTrackSampleRate = 0;
@@ -922,7 +932,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                 }
                 return null;
             case "isEnded":
-                return ended && !output.hasRemaining() && !hasPendingSmartTail();
+                return ended && !output.hasRemaining() && !holdsSmartTail();
             case "flush":
                 flushState();
                 return null;
@@ -954,9 +964,20 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         int bytes = sampleBytes(inputEncoding);
         boolean supported = bytes > 0;
         boolean valid = supported && inputRateHz > 0
-                && inputChannels >= 1 && inputChannels <= 2;
+                && inputChannels >= 1 && inputChannels <= TahoeAudioQuality.MAX_CHANNELS;
         boolean dspReconfigure = dsp == null || inputRateHz != outRate
                 || inputChannels != channels;
+        if (valid && active && !dspReconfigure && inputEncoding == inEncoding && holdsSmartTail()) {
+            if ((tailRate != inRate || tailEncoding != inEncoding) && formatCtor != null) {
+                try {
+                    return formatCtor.newInstance(tailRate, channels, tailEncoding);
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // Fall through to normal reconfigure if format construction fails.
+                }
+            } else {
+                return format;
+            }
+        }
         if (!valid || dspReconfigure) dsp27Arm = null;
         inRate = inputRateHz;
         outRate = inputRateHz;
@@ -965,6 +986,10 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         tailEncoding = inputEncoding;
         closeTailResampler();
         channels = inputChannels;
+        if (inputChannels > 2) {
+            exclusiveManagedAlignment = false;
+            exclusivePrerollSink = null;
+        }
         sampleBytes = bytes;
         carry = new byte[0];
         framesIn = 0;
@@ -1012,7 +1037,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
             LIVE.add(new WeakReference<>(this));
         }
         HqResamplePolicy policy = hqPolicy;
-        if (policy.enabled() && TahoeResampler.isNativeLoaded() && formatCtor != null) {
+        if (policy.enabled() && TahoeResampler.isNativeLoaded() && formatCtor != null && inputChannels <= 2) {
             int desiredRate = (policy.targetRate() >= 8_000 && policy.targetRate() <= 192_000)
                     ? policy.targetRate() : inputRateHz;
             int desiredEncoding = resolveTailEncoding(inputEncoding, policy.outputBits());
@@ -1152,31 +1177,6 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         boolean pitched = false;
         double renderedStartRate = 1.0;
         Dsp27Arm arm27 = dsp27Arm;
-        if (arm27 != null && canProcessDsp27() && Double.isFinite(song) && produced > 0) {
-            if (song >= arm27.startSec() - 0.15 && song <= arm27.endSec() + 5.0) {
-                if (!firstHitLogged && song >= arm27.startSec()) {
-                    firstHitLogged = true;
-                    emit("tahoe-dsp27-first-hit lane=" + lane + " serial=" + serial
-                            + " rawPtsUs=" + lastPtsUs + " offsetUs=" + rendererOffsetUs
-                            + " songS=" + fmt(song)
-                            + " window=" + fmt(arm27.startSec()) + "-" + fmt(arm27.endSec()));
-                }
-                TahoeDsp27 dsp27 = arm27.dsp();
-                dsp27.processStereo(pcm, 0, produced, song, 1.0);
-                dsp27ActiveFrames += produced;
-                transitionFrames.observe(dsp27ActiveFrames);
-                double lp = dsp27.lastLpHz();
-                double hp = dsp27.lastHpHz();
-                if (lp > 0.0 || hp > 0.0) {
-                    long nowMs = System.currentTimeMillis();
-                    if (dsp27LastLiveLogMs == 0L || nowMs < dsp27LastLiveLogMs || nowMs - dsp27LastLiveLogMs >= 1000L) {
-                        dsp27LastLiveLogMs = nowMs;
-                        emit("tahoe-dsp27-live lane=" + lane + " serial=" + serial
-                                + " songS=" + fmt(song) + " lp=" + fmt(lp) + " hp=" + fmt(hp));
-                    }
-                }
-            }
-        }
         if (sampleBytes >= 2 && produced > 0) {
             ByteBuffer previous = PITCHED_OUTPUT.get();
             boolean already = previous == input;
@@ -1348,15 +1348,50 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                     + " framesIn=" + framesIn + " framesOut=" + framesOut
                     + " pitch=" + (pitch != null));
         }
+        double blockRate = Double.isFinite(renderedStartRate) && renderedStartRate > 0.1 && renderedStartRate < 4.0
+                ? renderedStartRate : playbackRate;
+        double latencySec = (pitched && pitch != null && pitchLatencyFrames > 0 && outRate > 0)
+                ? (pitchLatencyFrames / (double) outRate) * blockRate : 0.0;
+        double renderedSong = Double.isFinite(song) ? Math.max(0.0, song - latencySec) : song;
+        // C27-07: run Core 27 DSP graph AFTER pitch.stretch (matching macOS
+        // AVMutableComposition CMTimeMapping -> MTAudioProcessingTap AUDSPGraph)
+        // with strict [regionStart, regionEnd] bypa window (0x2b5e7e8ec).
+        if (arm27 != null && canProcessDsp27() && Double.isFinite(renderedSong) && produced > 0) {
+            double blockEndSong = renderedSong + (outRate > 0 ? (produced / (double) outRate) * blockRate : 0.0);
+            if (blockEndSong >= arm27.startSec() && renderedSong <= arm27.endSec()) {
+                if (!firstHitLogged && blockEndSong >= arm27.startSec()) {
+                    firstHitLogged = true;
+                    emit("tahoe-dsp27-first-hit lane=" + lane + " serial=" + serial
+                            + " rawPtsUs=" + lastPtsUs + " offsetUs=" + rendererOffsetUs
+                            + " songS=" + fmt(renderedSong)
+                            + " rate=" + fmt(blockRate)
+                            + " window=" + fmt(arm27.startSec()) + "-" + fmt(arm27.endSec()));
+                }
+                TahoeDsp27.MultiChannel dsp27 = arm27.dsp();
+                dsp27.processInterleaved(out, 0, produced, renderedSong, blockRate);
+                dsp27ActiveFrames += produced;
+                transitionFrames.observe(dsp27ActiveFrames);
+                double lp = dsp27.lastLpHz();
+                double hp = dsp27.lastHpHz();
+                if (lp > 0.0 || hp > 0.0) {
+                    long nowMs = System.currentTimeMillis();
+                    if (dsp27LastLiveLogMs == 0L || nowMs < dsp27LastLiveLogMs || nowMs - dsp27LastLiveLogMs >= 1000L) {
+                        dsp27LastLiveLogMs = nowMs;
+                        emit("tahoe-dsp27-live lane=" + lane + " serial=" + serial
+                                + " songS=" + fmt(renderedSong) + " lp=" + fmt(lp) + " hp=" + fmt(hp));
+                    }
+                }
+            }
+        }
         if (arm27 == null && dsp != null && !graphBypass.bypassed()) {
-            if (Double.isFinite(song)) {
-                long songFrame = TahoeDspClock.frame(song, outRate);
-                dsp.setTimelinePosition(songFrame, playbackRate);
+            if (Double.isFinite(renderedSong)) {
+                long songFrame = TahoeDspClock.frame(renderedSong, outRate);
+                dsp.setTimelinePosition(songFrame, blockRate);
                 if (!firstHitLogged && dsp.hit(songFrame)) {
                     firstHitLogged = true;
                     emit("tahoe-dsp-first-hit lane=" + lane + " serial=" + serial
                             + " rawPtsUs=" + lastPtsUs + " offsetUs=" + rendererOffsetUs
-                            + " songS=" + fmt(song)
+                            + " songS=" + fmt(renderedSong)
                             + " window=" + fmt(dsp.windowStart() / (double) outRate)
                             + "-" + fmt(dsp.windowEnd() / (double) outRate)
                             + " songFrame=" + songFrame);
@@ -1368,10 +1403,59 @@ public final class TahoeAudioProcessor implements InvocationHandler {
             // processor at fade-reset, which previously made Beat summaries read 0.
             transitionFrames.observe(dsp.activeFrames());
         }
+        boolean isInt32 = inEncoding == android.media.AudioFormat.ENCODING_PCM_32BIT
+                || inEncoding == EXO_PCM_32BIT;
+        if (isInt32 && smart != null && Double.isFinite(song)) {
+            long smartFrame = TahoeDspClock.frame(song, outRate);
+            long firstEffectFrame = Math.max(smartFrame, smart.startFrame());
+            long endEffectFrame = Math.min(smartFrame + produced, smart.endFrame());
+            if (endEffectFrame > firstEffectFrame)
+                smartActiveFrames += endEffectFrame - firstEffectFrame;
+            int totalSamples = produced * channels;
+            ByteBuffer floatView = ByteBuffer.allocate(totalSamples * Float.BYTES)
+                    .order(ByteOrder.nativeOrder());
+            floatView.asFloatBuffer().put(out, 0, totalSamples);
+            floatView.position(0).limit(totalSamples * Float.BYTES);
+            byte[] before = null;
+            if (!smartReported && smartProbeFrame >= smartFrame
+                    && smartProbeFrame < smartFrame + produced) {
+                before = new byte[floatView.remaining()];
+                floatView.duplicate().get(before);
+            }
+            try {
+                if (!smart.process(floatView, produced, Float.BYTES, smartFrame)) {
+                    emit("tahoe-smart-effect-rejected serial=" + serial);
+                    smart = null;
+                } else {
+                    floatView.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer().get(out, 0, totalSamples);
+                    if (smart.tailEntered() && !smartTailEntered) {
+                        smartTailEntered = true;
+                        emit("tahoe-smart-tail-enter serial=" + serial
+                                + " endFrame=" + smart.endFrame()
+                                + " tailEndFrame=" + smart.tailEndFrame());
+                    }
+                    if (before != null) {
+                        double delta = differenceRms(before, floatView, Float.BYTES);
+                        if (Double.isFinite(delta)) {
+                            lastSmartReverbDeltaRms = delta;
+                            lastSmartReverbSerial = serial;
+                            smartReported = true;
+                            emit("tahoe-smart-effect-live serial=" + serial + " frames=" + produced
+                                    + " selframe=" + smartFrame + " probeFrame=" + smartProbeFrame
+                                    + " deltaRms=" + delta);
+                        }
+                    }
+                }
+            } catch (RuntimeException failure) {
+                emit("tahoe-smart-effect-error serial=" + serial
+                        + " reason=" + failure.getClass().getSimpleName());
+                smart = null;
+            }
+        }
         var target = replaceOutput(produced * frameBytes);
         encode(out, produced * channels, target);
         target.flip();
-        if (smart != null && Double.isFinite(song)) {
+        if (!isInt32 && smart != null && Double.isFinite(song)) {
             // Use the same song clock as the DSP/filters. A separate framesIn
             // anchor drifted across a flush and could not follow a seek.
             long smartFrame = TahoeDspClock.frame(song, outRate);
@@ -1434,7 +1518,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
     }
 
     private ByteBuffer takeOutput() {
-        if (!output.hasRemaining() && ended && hasPendingSmartTail()) {
+        if (!output.hasRemaining() && ended && holdsSmartTail()) {
             return drainSmartTailBlock();
         }
         ByteBuffer result = output;
@@ -1636,6 +1720,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         flushState();
         closeTailResampler();
         active = false;
+        lane = -1;
         dsp = null;
         dsp27Arm = null;
         smart = null;

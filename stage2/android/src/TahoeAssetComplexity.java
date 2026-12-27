@@ -31,8 +31,8 @@ final class TahoeAssetComplexity {
                 || Boolean.FALSE.equals(incomingSubscription)) {
             return TahoeTransitionComplexity.FALLBACK_ONLY;
         }
-        if ((outgoingSpatial && incomingMissingEditList)
-                || (incomingSpatial && outgoingMissingEditList)) {
+        if ((outgoingSpatial && outgoingMissingEditList)
+                || (incomingSpatial && incomingMissingEditList)) {
             return SMART_OR_FALLBACK;
         }
         return TahoeTransitionComplexity.ALL_ALGORITHMS;

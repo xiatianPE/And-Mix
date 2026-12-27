@@ -42,8 +42,8 @@ final class TahoeTransitionComplexity {
 
     static double maxIncoming(double durationSeconds) {
         if (!Double.isFinite(durationSeconds) || durationSeconds < 0.0) return Double.NaN;
-        // 0x27ecba1dc.
-        return Math.min(durationSeconds, BOUNDARY_CAP_SECONDS);
+        // 25G83 0x27ecba1dc / 26B131 0x2b5e96068: min(maxPreferred(D), 60.0).
+        return Math.min(maxPreferred(durationSeconds), BOUNDARY_CAP_SECONDS);
     }
 
     /** 0x27ecbe844/0x27ecbdf64. Non-spatial is always all complexities. */
@@ -61,11 +61,22 @@ final class TahoeTransitionComplexity {
     }
 
     static boolean fitsOutgoing(double durationSeconds, double start, double end) {
-        return fits(durationSeconds, maxOutgoing(durationSeconds), start, end);
+        // 25G83 0x27ecc23d4 / 26B131 0x2b5ea03b8: boundary offsets, not span.
+        if (!Double.isFinite(durationSeconds) || durationSeconds < 0.0) return true;
+        if (!Double.isFinite(start) || !Double.isFinite(end) || !(end > start)) return false;
+        var bounds = TahoeSongTimingBounds.fromPlanningDuration(durationSeconds);
+        return start >= bounds.minimumOutgoingStart() - 1e-9
+                && end >= bounds.minimumOutgoingEnd() - 1e-9
+                && end <= durationSeconds + 1e-9;
     }
 
     static boolean fitsIncoming(double durationSeconds, double start, double end) {
-        return fits(durationSeconds, maxIncoming(durationSeconds), start, end);
+        // 25G83 0x27ecc29f0 / 26B131 0x2b5ea0c68: boundary offset, not span.
+        if (!Double.isFinite(durationSeconds) || durationSeconds < 0.0) return true;
+        if (!Double.isFinite(start) || !Double.isFinite(end) || !(end > start)) return false;
+        var bounds = TahoeSongTimingBounds.fromPlanningDuration(durationSeconds);
+        return start >= -1e-9
+                && end <= Math.min(durationSeconds, bounds.maximumIncomingEnd()) + 1e-9;
     }
 
     private static boolean fits(double durationSeconds, double maximum, double start, double end) {

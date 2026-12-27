@@ -10,7 +10,7 @@ public final class ConflictMatrix {
     public static String autoMixBlock(FeatureSwitches switches, AudioFormatInfo lead,
                                       AudioFormatInfo follow, boolean resampleActive) {
         if (!switches.autoMix()) return "switch-off";
-        String format = formatBlock(lead, follow);
+        String format = formatBlock(lead, follow, true);
         if (format != null) return format;
         if (lead.sampleRate() != follow.sampleRate() && !resampleActive) {
             return "mixed-rate-without-resample";
@@ -21,7 +21,7 @@ public final class ConflictMatrix {
     public static String resampleBlock(FeatureSwitches switches, AudioFormatInfo lead,
                                        AudioFormatInfo follow, OutputRatePlan rate) {
         if (!switches.hqResample()) return "switch-off";
-        String format = formatBlock(lead, follow);
+        String format = formatBlock(lead, follow, false);
         if (format != null) return format;
         if (!rate.locked()) return "output-rate-unlocked";
         return null;
@@ -30,7 +30,7 @@ public final class ConflictMatrix {
     public static String exclusiveBlock(FeatureSwitches switches, AudioFormatInfo lead,
                                         AudioFormatInfo follow, OutputRatePlan rate) {
         if (!switches.exclusive()) return "switch-off";
-        String format = formatBlock(lead, follow);
+        String format = formatBlock(lead, follow, false);
         if (format != null) return format;
         if (!rate.locked()) return "output-rate-unlocked";
         return null;
@@ -38,9 +38,16 @@ public final class ConflictMatrix {
 
     /** Shared PCM readability/format guard used by all three features. */
     static String formatBlock(AudioFormatInfo lead, AudioFormatInfo follow) {
+        return formatBlock(lead, follow, false);
+    }
+
+    static String formatBlock(AudioFormatInfo lead, AudioFormatInfo follow, boolean allowMultichannel) {
         if (!lead.known() || !follow.known()) return "format-unknown";
         if (lead.offload() || follow.offload()) return "offload-no-pcm";
-        if (!lead.stereoOrMono() || !follow.stereoOrMono()) return "channel-unsupported";
+        boolean chOk = allowMultichannel
+                ? (lead.supportedChannels() && follow.supportedChannels())
+                : (lead.stereoOrMono() && follow.stereoOrMono());
+        if (!chOk) return "channel-unsupported";
         if (!lead.pcmEncoding() || !follow.pcmEncoding()) return "encoding-unsupported";
         if (!lead.rateInRange() || !follow.rateInRange()) return "sample-rate-unsupported";
         return null;

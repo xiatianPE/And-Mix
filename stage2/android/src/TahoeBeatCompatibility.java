@@ -21,5 +21,21 @@ final class TahoeBeatCompatibility {
         return outgoing.equals(incoming);
     }
 
+    /** 25G83 0x27ece1a14 / 26B131 0x2b5ea1520 tempo pre-gate:
+     *  returns null while either song's tempo observation has not arrived;
+     *  returns TRUE when outgoing has != 1 tempo segment or either first BPM is
+     *  unavailable; otherwise checks {@link #tempoCompatible(int)} on the
+     *  expanded (0.287) tempo relationship. */
+    static Boolean tempoPreGate(boolean leadObserved, boolean followObserved,
+                                int leadSegmentCount, Double leadFirstBpm,
+                                Double followFirstBpm,
+                                java.util.function.ToIntBiFunction<Double, Double> expandedRelationship) {
+        if (!leadObserved || !followObserved) return null;
+        if (leadSegmentCount != 1 || leadFirstBpm == null || followFirstBpm == null) {
+            return Boolean.TRUE;
+        }
+        return tempoCompatible(expandedRelationship.applyAsInt(leadFirstBpm, followFirstBpm));
+    }
+
     private TahoeBeatCompatibility() {}
 }

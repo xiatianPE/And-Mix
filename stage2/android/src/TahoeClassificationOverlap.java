@@ -20,7 +20,6 @@ final class TahoeClassificationOverlap {
         TahoeFlexEvent previous=null;
         for (long ordinal=first;ordinal<=last;ordinal++) {
             var event=events.get((int)ordinal);
-            if (event.scale()==0) continue;
             boolean keep=!everyOther || (index & 1)==0;
             index++;
             if (!keep) continue;

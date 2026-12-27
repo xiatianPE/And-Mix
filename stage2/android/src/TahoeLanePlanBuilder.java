@@ -38,8 +38,9 @@ final class TahoeLanePlanBuilder {
     }
 
     /** Phase 2 DSP-only lane: keys are indexed directly in song frames
-     *  (round(songSeconds * outputRate)), matching TahoeAudioProcessor's
-     *  songFrame lookup. Gain stays 1.0 because PlayerAudioFadeControl owns gain. */
+     *  (round(songSeconds * outputRate)), sampling gain (kind == 0), low-pass
+     *  (kind == 1), and high-pass (kind == 2) on the lane's song clock. Gain
+     *  stays 1.0 only when gainEffects is empty (e.g., host fade owns gain). */
     static TahoeLaneTimeline buildDsp(TahoeTransitionPlan plan, int lane,
                                       long anchorFrame, int outputRate, double songAtAnchor) {
         if (plan == null || (lane != 0 && lane != 1) || outputRate <= 0
@@ -56,6 +57,9 @@ final class TahoeLanePlanBuilder {
             else if (effect.kind() == 2) highPass.add(effect);
         }
         if (gainEffects.isEmpty() && lowPass.isEmpty() && highPass.isEmpty()) return null;
+        if (hasDuplicateWindow(gainEffects) || hasDuplicateWindow(lowPass) || hasDuplicateWindow(highPass)) {
+            return null;
+        }
 
         double endSong = songAtAnchor;
         for (var effect : gainEffects) endSong = Math.max(endSong, effect.end());
@@ -80,7 +84,9 @@ final class TahoeLanePlanBuilder {
         return TahoeLaneTimeline.of(keys);
     }
 
-    /** Returns null when the lane has neither a gain nor a filter to apply. */
+    /** Legacy transition-clock fixture helper (no production callers; retained
+     *  for LanePlanBuilderCheck). Production DSP uses {@link #buildDsp}.
+     *  Returns null when the lane has neither a gain nor a filter to apply. */
     static TahoeLaneTimeline build(TahoeBeatMatchedPlan plan, int lane,
                                    long anchorFrame, int outputRate, double songAtAnchor) {
         if (plan == null || (lane != 0 && lane != 1) || outputRate <= 0
@@ -135,6 +141,18 @@ final class TahoeLanePlanBuilder {
         double value = gain == null ? 1 : gain.atTransitionTime(transition);
         return new TahoeLaneTimeline.Key(frame, value,
                 sample(lowPass, song, 1), sample(highPass, song, 2));
+    }
+
+    private static boolean hasDuplicateWindow(List<TahoeDuration.StyleEightEffect> effects) {
+        // 26B131 0x2b5edc894: reject duplicate automation schedules for the same parameter window.
+        for (int i = 0; i < effects.size(); i++) {
+            var a = effects.get(i);
+            for (int j = i + 1; j < effects.size(); j++) {
+                var b = effects.get(j);
+                if (a.start() == b.start() && a.end() == b.end()) return true;
+            }
+        }
+        return false;
     }
 
     private static double sampleGain(List<TahoeDuration.StyleEightEffect> effects, double song) {

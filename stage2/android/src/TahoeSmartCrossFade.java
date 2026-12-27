@@ -8,6 +8,8 @@ final class TahoeSmartCrossFade {
     private static final double WINDOW_SECONDS = 1.0;
     // 25G83 0x27eccdc3c / 0x27eccdb30 / 0x27ecaed14.
     private static final double MIN_AVG_LOUDNESS = -30.0;
+    // 25G83 0x27ecaf5e8 / 26B131 0x2b5e845a0: Smart non-silent loudness prefix threshold.
+    private static final double NON_SILENT_THRESHOLD_DB = -60.0;
     private static final double MAX_FADE_RATE = 1.0;
     private static final double TREND_DELTA_DB = 6.0;
     private static final double TREND_DEADBAND_DB = 1.0;
@@ -17,12 +19,20 @@ final class TahoeSmartCrossFade {
     private static final double MAX_OUTGOING_SECONDS = 5.0;
     private static final double MIN_TRUNCATED_SECONDS = 2.0;
     private static final double BASE_STYLE_SCORE = 3.0;
+    // 26B131 0x2b5ec1b34 / 0x2b5ea7ec0: Core 27 Smart base score is 10.0 (25G83 is 3.0).
+    private static final double BASE_STYLE_SCORE_27 = 10.0;
     private static final double END_TIME_SCORE_WEIGHT = 0.001;
 
     private TahoeSmartCrossFade() {}
 
     static boolean acceptsSectionTrend(ByteBuffer map, TahoeFlexEvent.SongInterval section, boolean outgoing) {
-        return sectionTrendTag(map, section, outgoing) >= 0;
+        int tag = sectionTrendTag(map, section, outgoing);
+        return outgoing ? tag >= 0 : isIncomingTrendAccepted(tag);
+    }
+
+    /** 25G83 0x27ecd6f20:324-326 / 26B131 0x2b5ebef80:583-585: incoming trend accepts only 0x00..0x3F. */
+    static boolean isIncomingTrendAccepted(int tag) {
+        return tag >= 0 && tag <= 0x3F;
     }
 
     static int sectionTrendTag(ByteBuffer map, TahoeFlexEvent.SongInterval section, boolean outgoing) {
@@ -43,52 +53,67 @@ final class TahoeSmartCrossFade {
             double sectionMean = meanLevel(map, sectionStart, sectionEnd);
             double tailMean = meanLevel(map, tailStart, count);
             double delta = tailMean - sectionMean;
+            double tailSlope = loudnessSlope(map, tailStart, count, Double.POSITIVE_INFINITY);
             boolean consistent = hasConsistentTrend(map, tailStart, count);
-            int consistency = consistencyBit(delta, consistent);
-            int tag = delta <= -TREND_DELTA_DB ? (0x40 | consistency)
-                    : delta >= TREND_DELTA_DB ? consistency : 0x80;
-            // 25G83 0x27ecd7418-0x27ecd742c:
-            // tag <= 0xFD && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0.
-            boolean fading = delta <= -TREND_DELTA_DB
-                    && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0;
+            int tag = computeTrendTag(map, sectionStart, sectionEnd, tailStart, count);
+            // 25G83 0x27ecd6f20:309-311 / 26B131 0x2b5ebef80:564-566:
+            // tag <= 0xFD && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0 (accepts only 0x41).
+            boolean fading = tag <= 0xFD && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0;
             TransitionDiagnostics.emit("tahoe-smart-outgoing-trend"
                     + " sectionStart=" + start + " sectionEnd=" + end
                     + " sectionMean=" + sectionMean + " tailMean=" + tailMean
-                    + " delta=" + delta + " tag=" + tag
+                    + " delta=" + delta + " tailSlope=" + tailSlope + " tag=" + tag
                     + " consistent=" + consistent + " fading=" + fading);
             return fading ? tag : -1;
         }
-        // 25G83 0x27ecaed14: same +/-6 dB delta and consistency bit on the
-        // incoming start section. Neutral is 0x80, falling is 0x40|bit and
-        // rising is 0x80|bit; every nonzero code feeds 0x27ecd9860's 4/44
-        // branch.
         int headEnd = sectionStart;
         while (headEnd < sectionEnd && sampleTime(map, headEnd) == start) headEnd++;
         if (headEnd == 0) return TREND_UNAVAILABLE;
         double headMean = meanLevel(map, 0, headEnd);
         double sectionMean = meanLevel(map, sectionStart, sectionEnd);
         double delta = sectionMean - headMean;
+        double headSlope = loudnessSlope(map, 0, headEnd, Double.POSITIVE_INFINITY);
         boolean consistent = hasConsistentTrend(map, 0, headEnd);
-        int tag = delta >= TREND_DELTA_DB ? consistencyBit(delta, consistent)
-                : delta > -TREND_DELTA_DB ? TREND_NEUTRAL
-                : (0x40 | consistencyBit(delta, consistent));
+        int tag = computeTrendTag(map, 0, headEnd, sectionStart, sectionEnd);
         TransitionDiagnostics.emit("tahoe-smart-incoming-trend delta=" + delta
-                + " consistent=" + consistent + " tag=" + tag + " headEnd=" + headEnd);
+                + " headSlope=" + headSlope + " consistent=" + consistent
+                + " tag=" + tag + " accepted=" + isIncomingTrendAccepted(tag)
+                + " headEnd=" + headEnd);
         return tag;
     }
 
-    /** 25G83 0x27ecaf460. The flag is the region's continuity bit. */
-    private static int consistencyBit(double delta, boolean consistent) {
-        if (Math.abs(delta) < TREND_DEADBAND_DB) return 1;
-        if (!consistent) return 1;
-        return delta < 0.0 ? 2 : 0;
+    /** 25G83 0x27ecaed14 / 0x27ecaee08 / 0x27ecaee80; 26B131 0x2b5e83c18 / 0x2b5e83d14 / 0x2b5e83d8c. */
+    private static int computeTrendTag(ByteBuffer map, int firstStart, int firstEnd,
+                                       int secondStart, int secondEnd) {
+        if (firstStart >= firstEnd || secondStart >= secondEnd) return TREND_UNAVAILABLE;
+        double delta = meanLevel(map, secondStart, secondEnd) - meanLevel(map, firstStart, firstEnd);
+        if (!Double.isFinite(delta)) return TREND_UNAVAILABLE;
+        if (delta >= TREND_DELTA_DB) {
+            double slope = loudnessSlope(map, firstStart, firstEnd, Double.POSITIVE_INFINITY);
+            boolean consistent = hasConsistentTrend(map, firstStart, firstEnd);
+            return classifySlope(slope, consistent) == 0 ? 0x00 : 0x01;
+        }
+        if (delta > -TREND_DELTA_DB) return TREND_NEUTRAL;
+        double slope = loudnessSlope(map, secondStart, secondEnd, Double.POSITIVE_INFINITY);
+        boolean consistent = hasConsistentTrend(map, secondStart, secondEnd);
+        return 0x40 | (classifySlope(slope, consistent) == 2 ? 1 : 0);
+    }
+
+    /** 25G83 0x27ecaf460 / 26B131 0x2b5e84430:
+     *  0 = consistent rising (slope >= 1.0),
+     *  2 = consistent falling (slope <= -1.0),
+     *  1 = flat (|slope| < 1.0), inconsistent, or undefined slope. */
+    private static int classifySlope(double slope, boolean consistent) {
+        if (!Double.isFinite(slope) || Math.abs(slope) < TREND_DEADBAND_DB || !consistent) {
+            return 1;
+        }
+        return slope < 0.0 ? 2 : 0;
     }
 
     static int preferredStyleFromTrend(int incomingTag, double outgoingNonSilentSeconds) {
+        if (!isIncomingTrendAccepted(incomingTag)) return -1;
         boolean longTail = outgoingNonSilentSeconds >= 5.0;
-        // 25G83 0x27ecd9860: only param_5 == 0 selects 3/33; every other
-        // trend code (0x80 neutral, 0xFE unavailable, 0x40|bit falling,
-        // 0x80|bit rising) selects 4/44.
+        // 25G83 0x27ecd9860 / 26B131 0x2b5ec1b34: 0x00 -> 3/33, 0x01 -> 4/44.
         if ((incomingTag & 0xff) == 0) return longTail ? 3 : 33;
         return longTail ? 4 : 44;
     }
@@ -97,15 +122,35 @@ final class TahoeSmartCrossFade {
 
     static List<CandidateScore> scoreCandidates(StylingRegions regions, int incomingTag,
                                                  double outgoingNonSilentSeconds, boolean lateToEarly) {
-        if (regions == null || incomingTag < 0) return List.of();
+        return scoreCandidates(regions, incomingTag, outgoingNonSilentSeconds, lateToEarly, false);
+    }
+
+    static List<CandidateScore> scoreCandidates(StylingRegions regions, int incomingTag,
+                                                 double outgoingNonSilentSeconds, boolean lateToEarly,
+                                                 boolean core27) {
+        if (regions == null || !isIncomingTrendAccepted(incomingTag)) return List.of();
         int preferredStyle = preferredStyleFromTrend(incomingTag, outgoingNonSilentSeconds);
         // Tahoe's placement tag adds this term only to candidates with a positive base score.
         double endTimeTerm = lateToEarly ? regions.outgoingEnd() - regions.incomingEnd() : 0.0;
-        double score = BASE_STYLE_SCORE + END_TIME_SCORE_WEIGHT * endTimeTerm;
+        double base = core27 ? BASE_STYLE_SCORE_27 : BASE_STYLE_SCORE;
+        double score = base + END_TIME_SCORE_WEIGHT * endTimeTerm;
         return List.of(new CandidateScore(3, preferredStyle == 3 ? score : 0.0),
                 new CandidateScore(33, preferredStyle == 33 ? score : 0.0),
                 new CandidateScore(4, preferredStyle == 4 ? score : 0.0),
                 new CandidateScore(44, preferredStyle == 44 ? score : 0.0));
+    }
+
+    static double regionMeanLoudness(ByteBuffer map, double start, double end) {
+        if (map == null || !Double.isFinite(start) || !Double.isFinite(end) || !(end > start)) {
+            return Double.NaN;
+        }
+        int count = map.limit() / SAMPLE_BYTES;
+        int first = 0;
+        while (first < count && sampleTime(map, first) < start) first++;
+        int last = first;
+        while (last < count && sampleTime(map, last) <= end) last++;
+        if (last == first) return Double.NaN;
+        return meanLevel(map, first, last);
     }
 
     private static double meanLevel(ByteBuffer map, int start, int end) {
@@ -120,14 +165,23 @@ final class TahoeSmartCrossFade {
 
     static AfterPlacement outgoingAfterPlacement(StylingRegions regions, Long outgoingUs,
                                                    double outgoingTrackSeconds) {
+        return outgoingAfterPlacement(regions, outgoingUs, outgoingTrackSeconds, 0.0);
+    }
+
+    static AfterPlacement outgoingAfterPlacement(StylingRegions regions, Long outgoingUs,
+                                                   double outgoingTrackSeconds, double safetyMarginSeconds) {
         if (outgoingUs == null) return AfterPlacement.UNKNOWN;
+        if (!Double.isFinite(safetyMarginSeconds) || safetyMarginSeconds < 0.0) {
+            return AfterPlacement.INVALID_REQUEST;
+        }
         double currentSeconds = outgoingUs / 1_000_000.0;
-        // Tahoe 0x2721dd674 validates the request before checking the region.
-        if (!(currentSeconds >= 0.0 && currentSeconds <= outgoingTrackSeconds)) {
+        double effectiveAfter = currentSeconds + safetyMarginSeconds;
+        // 25G83 0x27ec5754c / 0x2721dd674 validates currentTime + safetyMargin before checking the region.
+        if (!(currentSeconds >= 0.0 && effectiveAfter <= outgoingTrackSeconds)) {
             return AfterPlacement.INVALID_REQUEST;
         }
         if (regions == null) return AfterPlacement.NO_REGIONS;
-        return regions.outgoingStart() >= currentSeconds && regions.outgoingEnd() >= currentSeconds
+        return regions.outgoingStart() >= effectiveAfter && regions.outgoingEnd() >= effectiveAfter
                 ? AfterPlacement.ALLOWED : AfterPlacement.TOO_EARLY;
     }
 
@@ -202,28 +256,18 @@ final class TahoeSmartCrossFade {
         int first = 0;
         while (first < count && sampleTime(map, first) < lastSectionEnd) first++;
         int end = first;
-        // 25G83 0x27eccda1c: region average loudness > -30 dB and
-        // |fade rate| < 1.0. The candidate region is the contiguous
-        // non-silent run at the outgoing section end.
-        while (end < count && sampleLevel(map, end) > MIN_AVG_LOUDNESS) end++;
+        // 25G83 0x27ecd9694 / 0x27ecaf5e8; 26B131 0x2b5ec1938 / 0x2b5e845a0:
+        // raw tail contiguous prefix with level > -60.0 dB (no avg/fade-rate gate).
+        while (end < count && sampleLevel(map, end) > NON_SILENT_THRESHOLD_DB) end++;
         if (end == first) {
             TransitionDiagnostics.emit("tahoe-smart-nonsilent lastSectionEnd=" + lastSectionEnd
-                    + " duration=0.0 threshold=" + MIN_AVG_LOUDNESS
+                    + " duration=0.0 threshold=" + NON_SILENT_THRESHOLD_DB
                     + " first=" + first + " end=" + end);
-            return 0.0;
-        }
-        double average = meanLevel(map, first, end);
-        double fadeRate = loudnessSlope(map, first, end, Double.POSITIVE_INFINITY);
-        if (!(average > MIN_AVG_LOUDNESS) || !(Math.abs(fadeRate) <= MAX_FADE_RATE + 1e-4)) {
-            TransitionDiagnostics.emit("tahoe-smart-nonsilent-reject lastSectionEnd=" + lastSectionEnd
-                    + " average=" + average + " fadeRate=" + fadeRate
-                    + " threshold=" + MIN_AVG_LOUDNESS + " maxFade=" + MAX_FADE_RATE);
             return 0.0;
         }
         double duration = sampleTime(map, end - 1) - sampleTime(map, first);
         TransitionDiagnostics.emit("tahoe-smart-nonsilent lastSectionEnd=" + lastSectionEnd
-                + " duration=" + duration + " average=" + average
-                + " fadeRate=" + fadeRate + " threshold=" + MIN_AVG_LOUDNESS
+                + " duration=" + duration + " threshold=" + NON_SILENT_THRESHOLD_DB
                 + " first=" + first + " end=" + end);
         return duration;
     }
@@ -255,10 +299,18 @@ final class TahoeSmartCrossFade {
         double outgoingEnd = Math.min(outgoingTrackSeconds, outgoingStart + transitionSeconds);
         double duration = outgoingEnd - outgoingStart;
         if (!(duration > 0.0)) return null;
-        // 25G83 0x27ecda8c4/0x27ecd9000 uses the incoming loudness
-        // region start; it does not take a minimum with a rhythmic start.
-        double incomingStart = !Double.isNaN(nonSilentStart)
-                ? nonSilentStart : incomingRhythmicStart(incomingEvents, duration);
+        // 25G83 0x27ecda2c8/0x27ecd9000, 26B131 0x2b5ec26e8/0x2b5ec2660:
+        // combine rhythmic downbeat start and non-silent loudness start via max.
+        double rhythmicStart = incomingEvents == null || incomingEvents.isEmpty()
+                ? Double.NaN : incomingRhythmicStart(incomingEvents, duration);
+        double incomingStart;
+        if (Double.isFinite(nonSilentStart) && Double.isFinite(rhythmicStart)) {
+            incomingStart = Math.max(nonSilentStart, rhythmicStart);
+        } else if (Double.isFinite(nonSilentStart)) {
+            incomingStart = nonSilentStart;
+        } else {
+            incomingStart = rhythmicStart;
+        }
         if (Double.isNaN(incomingStart)) return null;
         if (!(incomingTrackSeconds - incomingStart >= duration)) return null;
         return new StylingRegions(outgoingStart, outgoingEnd, incomingStart, incomingStart + duration);
@@ -269,20 +321,22 @@ final class TahoeSmartCrossFade {
      *  the first bar/downbeat when no section marker is present. */
     static double incomingRhythmicStart(List<TahoeFlexEvent> events) {
         if (events == null) return Double.NaN;
-        for (var event : events) {
-            if (event.scale() == 3) return event.time();
+        var dbs = TahoeFlexEvent.downbeats(events);
+        for (var db : dbs) {
+            if (db.sectionBoundary()) return db.time();
         }
-        for (var event : events) {
-            if (event.scale() >= 1) return event.time();
+        for (var db : dbs) {
+            return db.time();
         }
         return Double.NaN;
     }
 
     static double incomingRhythmicStart(List<TahoeFlexEvent> events, double outgoingDuration) {
+        if (events == null) return Double.NaN;
         double sectionStart = Double.NaN;
-        for (var event : events) {
-            if (event.scale() == 3) {
-                sectionStart = event.time();
+        for (var db : TahoeFlexEvent.downbeats(events)) {
+            if (db.sectionBoundary()) {
+                sectionStart = db.time();
                 break;
             }
         }
@@ -316,7 +370,7 @@ final class TahoeSmartCrossFade {
         if (sampleTime(map, index) == sectionStart) lastBeforeOrAtStart = index;
         double start = Double.NaN;
         for (int sample = lastBeforeOrAtStart; sample >= 0; sample--) {
-            if (sampleLevel(map, sample) <= MIN_AVG_LOUDNESS) break;
+            if (sampleLevel(map, sample) <= NON_SILENT_THRESHOLD_DB) break;
             start = sampleTime(map, sample);
         }
         return start;
@@ -339,8 +393,7 @@ final class TahoeSmartCrossFade {
         var smoothed = ByteBuffer.allocate((sampleCount - firstTailSample) * SAMPLE_BYTES);
         double level = sampleLevel(map, firstTailSample);
         for (int index = firstTailSample; index < sampleCount; index++) {
-            // UNVERIFIED LOCAL HEURISTIC: 0.5/0.5 smoothing is not traced to
-            // the 25G83 provider; the raw and smoothed results are logged.
+            // 25G83 0x27ecaf48c / 26B131 0x2b5e8445c: 0.5/0.5 exponential tail smoothing.
             level = level * 0.5 + sampleLevel(map, index) * 0.5;
             smoothed.putDouble(level).putDouble(sampleTime(map, index));
         }
@@ -389,9 +442,8 @@ final class TahoeSmartCrossFade {
         return (count * sumTimeLevel - sumTime * sumLevel) / denominator;
     }
 
-    // UNVERIFIED LOCAL HEURISTIC: direction-change counting is not traced to
-    // the 25G83 provider.  Removed from the outgoing admission gate; still used
-    // by the incoming tag and stable-duration scan until the provider is ported.
+    // 25G83 0x27ecaf190 / 26B131 0x2b5e84170: count < 4 -> true; drop diff == 0;
+    // reject on 2nd adjacent sign flip.
     private static boolean hasConsistentTrend(ByteBuffer map, int start, int end) {
         if (end - start < 4) return true;
         boolean hasDirection = false;

@@ -32,7 +32,7 @@ final class TahoeBiquad {
     private boolean bypass = true;
 
     TahoeBiquad(int type, int channels, int rate) {
-        if ((type != LOW_PASS && type != HIGH_PASS) || channels < 1 || channels > 2 || rate <= 0) {
+        if ((type != LOW_PASS && type != HIGH_PASS) || channels < 1 || channels > TahoeAudioQuality.MAX_CHANNELS || rate <= 0) {
             throw new IllegalArgumentException("Invalid biquad");
         }
         this.type = type;

@@ -51,9 +51,9 @@ double am_apple_style9_score(double overlap, unsigned int speed_tag, int eligibi
     return am_apple_candidate_score(overlap, 15.0, factors, 6);
 }
 
-/* 25A354 0x2721b9b90: 25G83 predicate is before < 0xFC && 0xFB < after,
- * i.e. the pre-transform tempo is compatible and the post-transform tempo
- * is incompatible. The caller must supply the actual transformed candidate. */
+/* 25G83 0x27ecccd08..0x27ecccd40: before(0.16) >= 0xFC (incompatible under
+ * tight 0.16) && after(0.287) <= 0xFB (compatible under expanded 0.287).
+ * The caller must supply the actual transformed candidate. */
 double am_apple_style12_score(double overlap, unsigned int before_speed_tag,
                               unsigned int after_speed_tag, long long matched_bars,
                               int significant_vocals, double loudness_ratio, int has_loudness_ratio) {

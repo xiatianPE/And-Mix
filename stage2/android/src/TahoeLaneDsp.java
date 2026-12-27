@@ -84,18 +84,18 @@ final class TahoeLaneDsp {
         requestGain = Math.max(0, Math.min(4, gain));
     }
 
+    private volatile boolean gainSeeded;
+
     /** Arms an absolute-frame automation. Takes over gain and cutoffs until
      *  cleared or reset. */
     void setTimeline(TahoeLaneTimeline value) {
         timeline = value;
         activeFrames = 0;
+        gainSeeded = false;
     }
 
     void clearTimeline() {
-        timeline = null;
-        requestGain = 1;
-        requestLowPass = 0;
-        requestHighPass = 0;
+        reset();
     }
 
     long position() {
@@ -161,6 +161,7 @@ final class TahoeLaneDsp {
         appliedHighPass = 0;
         currentGain = 1f;
         targetGain = 1f;
+        gainSeeded = false;
         position = 0;
         timelinePosition = Long.MIN_VALUE;
         timelineRate = 1.0;
@@ -205,9 +206,10 @@ final class TahoeLaneDsp {
         while (offset < frames) {
             int sub = Math.min(step, frames - offset);
             long subSongFrames = Math.max(1L, Math.round(sub * rateScale));
-            if (position == 0 && offset == 0 && timeline != null) {
+            if (!gainSeeded && timeline != null) {
                 double g0 = timeline.at(Math.round(timelineAt)).gain();
                 currentGain = (float) Math.max(0, Math.min(4, g0));
+                gainSeeded = true;
             }
             applyTimeline(Math.round(timelineAt), (int) subSongFrames);
             applyRequests();

@@ -6,6 +6,10 @@ import java.nio.ByteOrder;
 /** Native Smart outgoing effect for one continuous stereo PCM stream. */
 final class TahoeSmartPcm {
     private final boolean dryOutgoing;
+    private final int channels;
+    private final int[][] channelGroups;
+    private final TahoeSmartPcm[] groupEffects;
+    private ByteBuffer groupBuf;
     private final ByteBuffer state;
     private final ByteBuffer storage;
     private final long startFrame;
@@ -42,23 +46,46 @@ final class TahoeSmartPcm {
 
     TahoeSmartPcm(int style, int sampleRate, double outgoingStart, double outgoingEnd,
                   double incomingStart, double incomingEnd) {
+        this(style, sampleRate, 2, outgoingStart, outgoingEnd, incomingStart, incomingEnd);
+    }
+
+    TahoeSmartPcm(int style, int sampleRate, int channels, double outgoingStart, double outgoingEnd,
+                  double incomingStart, double incomingEnd) {
         if (!TahoeStyleCatalog.smart(style) || sampleRate < 8000 || sampleRate > 192000
+                || channels < 1 || channels > TahoeAudioQuality.MAX_CHANNELS
                 || !Double.isFinite(outgoingStart) || !Double.isFinite(outgoingEnd)
                 || !Double.isFinite(incomingStart) || !Double.isFinite(incomingEnd)
                 || outgoingStart < 0 || outgoingEnd <= outgoingStart
                 || incomingStart < 0 || incomingEnd < incomingStart)
             throw new IllegalArgumentException("Invalid Smart PCM recipe");
+        this.channels = channels;
         // Original catalog: 3 has no effects; 4 only has incoming GAIN.
         // Neither has an outgoing reverb state, so do not instantiate one.
         dryOutgoing = style == 3 || style == 4;
         startFrame = (long) Math.ceil(outgoingStart * sampleRate);
         endFrame = (long) Math.ceil(outgoingEnd * sampleRate);
         if (dryOutgoing) {
+            channelGroups = null;
+            groupEffects = null;
             state = null;
             storage = null;
             tailEndFrame = endFrame;
             return;
         }
+        if (channels != 2) {
+            channelGroups = TahoeSpatialTiming.channelGroups(channels);
+            groupEffects = new TahoeSmartPcm[channelGroups.length];
+            for (int g = 0; g < channelGroups.length; g++) {
+                groupEffects[g] = new TahoeSmartPcm(style, sampleRate, 2,
+                        outgoingStart, outgoingEnd, incomingStart, incomingEnd);
+            }
+            state = null;
+            storage = null;
+            tailEndFrame = groupEffects[0].tailEndFrame;
+            return;
+        }
+        channelGroups = null;
+        groupEffects = null;
         state = ByteBuffer.allocateDirect(stateBytes());
         int bytes = prepare(state, style, sampleRate, outgoingStart, outgoingEnd,
                             incomingStart, incomingEnd);
@@ -79,8 +106,11 @@ final class TahoeSmartPcm {
         if (pcm == null || pcm.isReadOnly() || pcm.order() != ByteOrder.nativeOrder() ||
                 (sampleBytes != Short.BYTES && sampleBytes != Float.BYTES && sampleBytes != 3) ||
                 frames < 0 || songFrame < 0 || songFrame > Long.MAX_VALUE - frames ||
-                (long) frames * 2 * sampleBytes > pcm.remaining()) return false;
+                (long) frames * channels * sampleBytes > pcm.remaining()) return false;
         if (dryOutgoing) return true;
+        if (groupEffects != null) {
+            return processMultichannel(pcm, frames, sampleBytes, songFrame);
+        }
         long first = Math.max(songFrame, startFrame);
         long end = Math.min(songFrame + frames, tailEndFrame);
         if (first >= end) return true;
@@ -93,6 +123,51 @@ final class TahoeSmartPcm {
         int offset = pcm.position() + skip * 2 * sampleBytes;
         if (!render(state, storage, pcm, offset, count, sampleBytes,
                     first, startFrame, endFrame, tailEndFrame)) return false;
+        nextEffectFrame = end;
+        if (end > endFrame) tailEntered = true;
+        if (end >= tailEndFrame) tailFinished = true;
+        return true;
+    }
+
+    private boolean processMultichannel(ByteBuffer pcm, int frames, int sampleBytes, long songFrame) {
+        long first = Math.max(songFrame, startFrame);
+        long end = Math.min(songFrame + frames, tailEndFrame);
+        if (first >= end) return true;
+        if (nextEffectFrame >= 0) {
+            if (nextEffectFrame >= end) return true;
+            if (first < nextEffectFrame) first = nextEffectFrame;
+        }
+        int skip = (int) (first - songFrame);
+        int count = (int) (end - first);
+        int stereoBytes = count * 2 * sampleBytes;
+        if (groupBuf == null || groupBuf.capacity() < stereoBytes) {
+            groupBuf = ByteBuffer.allocateDirect(stereoBytes).order(ByteOrder.nativeOrder());
+        }
+        int basePos = pcm.position() + skip * channels * sampleBytes;
+        int frameBytes = channels * sampleBytes;
+        for (int g = 0; g < channelGroups.length; g++) {
+            int chA = channelGroups[g][0];
+            int chB = channelGroups[g][1];
+            groupBuf.clear();
+            groupBuf.limit(stereoBytes);
+            for (int f = 0; f < count; f++) {
+                int srcA = basePos + f * frameBytes + chA * sampleBytes;
+                int srcB = chB >= 0 ? (basePos + f * frameBytes + chB * sampleBytes) : srcA;
+                for (int b = 0; b < sampleBytes; b++) groupBuf.put(pcm.get(srcA + b));
+                for (int b = 0; b < sampleBytes; b++) groupBuf.put(pcm.get(srcB + b));
+            }
+            groupBuf.flip();
+            if (!groupEffects[g].process(groupBuf, count, sampleBytes, first)) return false;
+            for (int f = 0; f < count; f++) {
+                int dstA = basePos + f * frameBytes + chA * sampleBytes;
+                int srcOff = f * 2 * sampleBytes;
+                for (int b = 0; b < sampleBytes; b++) pcm.put(dstA + b, groupBuf.get(srcOff + b));
+                if (chB >= 0) {
+                    int dstB = basePos + f * frameBytes + chB * sampleBytes;
+                    for (int b = 0; b < sampleBytes; b++) pcm.put(dstB + b, groupBuf.get(srcOff + sampleBytes + b));
+                }
+            }
+        }
         nextEffectFrame = end;
         if (end > endFrame) tailEntered = true;
         if (end >= tailEndFrame) tailFinished = true;
@@ -113,7 +188,11 @@ final class TahoeSmartPcm {
 
     /** Begin a new PCM epoch after a seek or a sink reset on the owning audio thread. */
     void reset() {
-        if (!dryOutgoing) resetState(state);
+        if (groupEffects != null) {
+            for (TahoeSmartPcm g : groupEffects) g.reset();
+        } else if (!dryOutgoing) {
+            resetState(state);
+        }
         nextEffectFrame = -1;
         tailEntered = false;
         tailFinished = false;

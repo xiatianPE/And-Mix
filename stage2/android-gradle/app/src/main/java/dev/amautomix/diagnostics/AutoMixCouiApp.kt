@@ -399,6 +399,7 @@ private fun StatusOverviewSection(
     // 一行 4 个等高小方块
     val snap = controller.snapshot
     val autoMixValue = when {
+        controller.autoMixLockedByHiRes -> "交叉淡入"
         snap.isCore27() -> "27 核心"
         snap.isCore26() -> "26 核心"
         else -> "交叉淡入"
@@ -433,7 +434,7 @@ private fun StatusOverviewSection(
             dark = dark,
             colors = colors,
             icon = Icons.Rounded.Star,
-            iconTint = if (snap.autoMix()) accent else colors.summary,
+            iconTint = if (controller.effectiveAutoMix) accent else colors.summary,
             label = "混音核心",
             value = autoMixValue,
         )
@@ -542,7 +543,7 @@ private fun SettingsSections(
     val coreAnchor = rememberCouiMenuAnchor()
 
     val selectedMode = AutoMixOptions.autoMixModes.firstOrNull {
-        it.value.equals(snap.autoMixMode(), ignoreCase = true)
+        it.value.equals(controller.effectiveAutoMixMode, ignoreCase = true)
     } ?: AutoMixOptions.autoMixModes.first()
 
     val selectedEngine = AutoMixOptions.engines.firstOrNull {
@@ -551,10 +552,10 @@ private fun SettingsSections(
 
     val activeRateOptions = when {
         !controller.effectiveExclusive -> AutoMixOptions.ratesAutoSystem
-        snap.autoMix() -> AutoMixOptions.ratesAutoMix48
+        controller.effectiveAutoMix -> AutoMixOptions.ratesAutoMix48
         else -> AutoMixOptions.ratesManualOnly
     }
-    val effectivePresetRate = if (controller.effectiveExclusive && !snap.autoMix() && snap.presetRate() == ModuleSettings.RATE_AUTO) {
+    val effectivePresetRate = if (controller.effectiveExclusive && !controller.effectiveAutoMix && snap.presetRate() == ModuleSettings.RATE_AUTO) {
         ModuleSettings.RATE_96000
     } else {
         snap.presetRate()
@@ -572,9 +573,15 @@ private fun SettingsSections(
     } ?: AutoMixOptions.volModes.first()
 
     // 板块 1：混音核心
+    val coreInteractive = !controller.autoMixLockedByHiRes
+    val coreFooter = if (controller.autoMixLockedByHiRes) {
+        "无法在高解析度无损音质开启智能混音，已强制回退到交叉淡入淡出；\n请前往 Apple Music 音频质量设置将高解析度无损切换为无损或更低音质"
+    } else {
+        selectedMode.summary
+    }
     Group(
         title = "混音核心",
-        footer = selectedMode.summary,
+        footer = coreFooter,
         colors = colors,
     ) {
         Box {
@@ -582,29 +589,48 @@ private fun SettingsSections(
             Item(
                 modifier = Modifier
                     .couiMenuAnchor(coreAnchor)
-                    .couiButtonFeedback(dark, coreSource, true, list = true, hoverLocked = coreMenuOpen)
-                    .clickable(coreSource, indication = null, role = Role.Button) {
+                    .couiButtonFeedback(dark, coreSource, coreInteractive, list = true, hoverLocked = coreMenuOpen)
+                    .clickable(coreSource, indication = null, enabled = coreInteractive, role = Role.Button) {
                         coreAnchor.open { coreMenuOpen = true }
                     },
-                title = { Text(text = "过渡模式", kind = CouiTextKind.ItemTitle, color = colors.title) },
+                enabled = coreInteractive,
+                title = {
+                    Text(
+                        text = "过渡模式",
+                        kind = CouiTextKind.ItemTitle,
+                        color = if (coreInteractive) colors.title else colors.disabled,
+                    )
+                },
                 summary = {
                     Text(
-                        text = "切换 26 / 27 核心或交叉淡入淡出，\n选择后重启自动记忆",
+                        text = if (coreInteractive) {
+                            "切换 26 / 27 核心或交叉淡入淡出，\n选择后重启自动记忆"
+                        } else {
+                            "无法在高解析度无损音质开启智能混音"
+                        },
                         kind = CouiTextKind.ItemSummary,
-                        color = colors.summary,
+                        color = if (coreInteractive) colors.summary else colors.disabled,
                     )
                 },
                 trailing = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = selectedMode.shortLabel, kind = CouiTextKind.ItemSummary, color = colors.summary)
+                        Text(
+                            text = selectedMode.shortLabel,
+                            kind = CouiTextKind.ItemSummary,
+                            color = if (coreInteractive) colors.summary else colors.disabled,
+                        )
                         Spacer(Modifier.width(4.dp))
-                        Icon(CouiIcons.Outlined.Popup, contentDescription = null, tint = colors.summary)
+                        Icon(
+                            CouiIcons.Outlined.Popup,
+                            contentDescription = null,
+                            tint = if (coreInteractive) colors.summary else colors.disabled,
+                        )
                     }
                 },
             )
             Menu(
                 anchor = coreAnchor,
-                expanded = coreMenuOpen,
+                expanded = coreMenuOpen && coreInteractive,
                 onDismissRequest = { coreMenuOpen = false },
                 items = AutoMixOptions.autoMixModes.map {
                     CouiMenuItem(it.value, it.label, selected = it.value == selectedMode.value)
@@ -626,7 +652,7 @@ private fun SettingsSections(
     val volModeAnchor = rememberCouiMenuAnchor()
 
     val hqFooter = when {
-        controller.effectiveExclusive && snap.autoMix() ->
+        controller.effectiveExclusive && controller.effectiveAutoMix ->
             "混音核心支持的无损音质上限仅为 48 kHz，\n独占 + 混音核心时默认使用 48 kHz 即可，无需过高重采样率"
         controller.hqLocked ->
             "交叉淡入淡出开启时，独占模式无法关闭重采样；\n如需完全关闭过渡，请前往 Apple Music 原生设置关闭交叉淡入淡出"
@@ -634,7 +660,7 @@ private fun SettingsSections(
             "用高精度重采样替代系统 SRC，\n减少混音与切歌采样率切换失真"
     }
     val rateSummaryText = when {
-        controller.effectiveExclusive && snap.autoMix() ->
+        controller.effectiveExclusive && controller.effectiveAutoMix ->
             "混音核心无损上限为 48 kHz，默认 48 kHz 即可"
         controller.effectiveExclusive ->
             "独占模式下请手动指定采样率（默认 96 kHz）"
@@ -798,6 +824,7 @@ private fun SettingsSections(
     val bpTag = if (controller.coreBpDirect) " (BP)" else ""
     val exclusiveFooter = when {
         !controller.coreRunning -> "Apple Music 未运行或模块未注入，\n请先启动 Apple Music 后再调整独占"
+        controller.exclusiveLockedByDolby -> "当前已在 Apple Music 中开启杜比全景声（多声道），\n便携小尾巴仅支持双声道，无法同时启用 USB 独占；\n如需独占请先在 Apple Music 设置中关闭杜比全景声"
         controller.detectedDacName == null -> "未检测到外部 USB DAC 设备，\n独占输出当前不可用"
         controller.effectiveExclusive -> {
             val modeDesc = when {
@@ -834,7 +861,11 @@ private fun SettingsSections(
     ) {
         CouiSwitchItem(
             title = "USB DAC 独占输出（实验中）",
-            summary = "绕过系统混音直通外接 DAC，\n支持硬件/软件音量控制与 Bit-Perfect 直通",
+            summary = if (controller.exclusiveLockedByDolby) {
+                "杜比全景声已开启，独占输出已自动锁定"
+            } else {
+                "绕过系统混音直通外接 DAC，\n支持硬件/软件音量控制与 Bit-Perfect 直通"
+            },
             checked = controller.effectiveExclusive,
             enabled = controller.canToggleExclusive,
             dark = dark,

@@ -34,6 +34,8 @@ public final class Core27Check {
         verifySettingsModes();
         if (args.length > 0) {
             verifyEndToEndPlanBeatMatched();
+            verifyWave1Core27Regressions();
+            verifyWave2Core27Regressions();
         }
         System.out.println("PASS: Core 27 partial rate windows, unequal bars, schedule-before-draw, frozen gain ownership, DSP beat clock, and settings");
     }
@@ -282,29 +284,49 @@ public final class Core27Check {
                 var incoming = result.schedule().incoming();
                 double outSpan = out.end() - out.start();
                 double inSpan = in.end() - in.start();
-                double ratio = outSpan / inSpan;
-                double rampTime = fraction * outSpan * Math.log(ratio) / (ratio - 1.0);
-                double outWindowEnd = out.start() + fraction * outSpan;
-                double inWindowEnd = in.start() + fraction * inSpan;
-                checkClose(rampTime, outgoing.transitionTimeAtSongTime(outWindowEnd), "outgoing rate endpoint");
-                checkClose(rampTime, incoming.transitionTimeAtSongTime(inWindowEnd), "incoming rate endpoint");
+                // 26B131 0x2b5e7d3bc/160/1ac/334: beat-locked rate = (outSpan/inSpan) * (inBeats/outBeats) = 0.80
+                double scaleRatio = (double) inBars / 4.0;
+                double outEndRate = (outSpan / inSpan) * scaleRatio;
+                double inStartRate = 1.0 / outEndRate;
+                checkClose(0.80, outEndRate, "beat-locked outEndRate");
+                checkClose(1.25, inStartRate, "beat-locked inStartRate");
+                double outRampTime = fraction * outSpan * Math.log(outEndRate) / (outEndRate - 1.0);
+                double outEndTime = outRampTime + (1.0 - fraction) * outSpan / outEndRate;
+                double inRampTime = fraction * inSpan * Math.log(inStartRate) / (inStartRate - 1.0);
+                double inDur = inRampTime + (1.0 - fraction) * inSpan;
+                double inOffset = Math.max(0.0, outEndTime - inDur);
+                checkClose(outRampTime, outgoing.transitionTimeAtSongTime(out.start() + fraction * outSpan), "outgoing rate endpoint");
+                checkClose(outEndTime, outgoing.transitionTimeAtSongTime(out.end()), "outgoing end");
+                checkClose(inOffset, incoming.transitionStart(), "incoming right-aligned start");
+                checkClose(inOffset + inRampTime, incoming.transitionTimeAtSongTime(in.start() + fraction * inSpan), "incoming rate endpoint");
+                checkClose(outEndTime, incoming.transitionTimeAtSongTime(in.end()), "incoming shared end");
                 for (var step : outgoing.stepValues()) {
-                    if (step.transitionStart() >= rampTime - 1e-9) checkClose(ratio, step.rate(), "held outgoing rate");
+                    if (step.transitionStart() >= outRampTime - 1e-9) checkClose(outEndRate, step.rate(), "held outgoing rate");
                 }
                 for (var step : incoming.stepValues()) {
-                    if (step.transitionStart() >= rampTime - 1e-9) checkClose(1.0, step.rate(), "held incoming unity");
+                    if (step.transitionStart() >= inOffset + inRampTime - 1e-9) checkClose(1.0, step.rate(), "held incoming unity");
                 }
-                double endTime = rampTime + (1.0 - fraction) * inSpan;
-                checkClose(endTime, outgoing.transitionTimeAtSongTime(out.end()), "outgoing shared end");
-                checkClose(endTime, incoming.transitionTimeAtSongTime(in.end()), "incoming shared end");
                 var beat = new TahoeBeatMatchedPlan(style, 1, 2, 500000, 500000,
                         Math.round(in.end() * 1_000_000), outgoing, incoming, List.of(), List.of());
                 var plan = TahoeTransitionPlan.beat(beat, null, null,
                         new TahoeTransitionPlan.DspRecipe27(result.outgoingRamps(), result.incomingRamps()));
-                checkClose(out.start() + 1 + endTime, plan.outgoingEndState().stretchedSong(), "chained stretched end");
+                checkClose(out.start() + 1 + outEndTime, plan.outgoingEndState().stretchedSong(), "chained stretched end");
                 if (style == 15) verifyDynamicDelay(plan.dspRecipe27().outgoingRamps());
             }
         }
+        // C27-01: same-tempo 120->120 BPM 4:3 must stay at unity rate 1.0 and right-align incoming to [2.0, 8.0].
+        var same120 = synthTrack(5, 120.0, new int[]{0});
+        var sameRes = TahoePlanner27.scheduleRecipe(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP,
+                TahoeStyleCatalog27.byId(16), 100,
+                new TahoeBeatCandidate(0, 0, 1, testBarRange(same120, 4), testBarRange(same120, 3), testBarRange(same120, 3)),
+                same120, same120, null, null);
+        if (sameRes == null) throw new AssertionError("120->120 4:3 must schedule");
+        checkClose(0.0, sameRes.schedule().outgoing().transitionStart(), "120->120 4:3 out start");
+        checkClose(8.0, sameRes.schedule().outgoing().transitionTimeAtSongTime(sameRes.schedule().outgoing().songEnd()), "120->120 4:3 out end");
+        checkClose(2.0, sameRes.schedule().incoming().transitionStart(), "120->120 4:3 in right-aligned start");
+        checkClose(8.0, sameRes.schedule().incoming().transitionTimeAtSongTime(sameRes.schedule().incoming().songEnd()), "120->120 4:3 in end");
+        for (var step : sameRes.schedule().outgoing().stepValues()) checkClose(1.0, step.rate(), "120->120 4:3 out unity");
+        for (var step : sameRes.schedule().incoming().stepValues()) checkClose(1.0, step.rate(), "120->120 4:3 in unity");
     }
 
     private static TahoeDuration.Candidate testBarRange(List<TahoeFlexEvent> events, int bars) {
@@ -420,7 +442,7 @@ public final class Core27Check {
         float[] repeated = new float[2 * 501];
         repeated[0] = 0.5f;
         repeater.processStereo(repeated, 0, 501, 10, 2.0);
-        if (repeated[0] != 0.5f || repeated[998] != 0f || repeated[1000] != 0.5f) {
+        if (repeated[0] != 0.5f || repeated[998] != 0f || Math.abs(repeated[1000] - 0.5f) > 1e-3f) {
             throw new AssertionError("Repeater must capture 500 rendered frames at the selected rate");
         }
     }
@@ -786,6 +808,14 @@ public final class Core27Check {
         if (TahoePlanner27.fitsPlacement(tooEarlyOut, validIn, 10.5, 239.0, 200.2)) {
             throw new AssertionError("Outgoing region violating minimumOutgoingStart/End must be rejected");
         }
+        // C27-16: Dance Style 17 allows up to 90.0s incoming end; other styles cap at 60.0s.
+        var longIntroIn = new TahoeDuration.Candidate(0, 50.0, 0, 16, 76.0, 16);
+        if (!TahoePlanner27.fitsPlacement(out, longIntroIn, 10.5, 239.0, 220.0, 17)) {
+            throw new AssertionError("Style 17 must allow incoming end 76.0s (<=90.0s cap)");
+        }
+        if (TahoePlanner27.fitsPlacement(out, longIntroIn, 10.5, 239.0, 220.0, 19)) {
+            throw new AssertionError("Style 19 must reject incoming end 76.0s (>60.0s cap)");
+        }
     }
 
     private static void verifyDance26B131Scoring() {
@@ -963,6 +993,310 @@ public final class Core27Check {
         int badExp = TahoeDuration.tempoCompatibilityRelationship(120.0, 85.0, 1) & 0xFF;
         if (badTight <= 251 || badExp <= 251) {
             throw new AssertionError("Expected 120->85 BPM incompatible (>251), got tight=" + badTight + " exp=" + badExp);
+        }
+    }
+
+    private static java.nio.ByteBuffer loudnessBuf(double[][] timeLevel) {
+        var buf = java.nio.ByteBuffer.allocateDirect(timeLevel.length * 16)
+                .order(java.nio.ByteOrder.nativeOrder());
+        for (int i = 0; i < timeLevel.length; i++) {
+            buf.putDouble(i * 16, timeLevel[i][1]);
+            buf.putDouble(i * 16 + 8, timeLevel[i][0]);
+        }
+        return buf;
+    }
+
+    private static List<TahoeFlexEvent> barTrack(int bars, double startAtBar, int anchorBar,
+                                                 double barSec, int[] sectionBars) {
+        double t0 = startAtBar - anchorBar * barSec;
+        double beatSec = barSec / 4.0;
+        var out = new ArrayList<TahoeFlexEvent>();
+        for (int b = 0; b <= bars; b++) {
+            boolean sec = false;
+            for (int sb : sectionBars) if (sb == b) { sec = true; break; }
+            double t = t0 + b * barSec;
+            out.add(new TahoeFlexEvent(t, sec ? 3 : 1, 0.9));
+            if (b < bars) {
+                for (int k = 1; k < 4; k++) {
+                    out.add(new TahoeFlexEvent(t + k * beatSec, 0, 0.5));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void verifyWave1Core27Regressions() {
+        var dummyVocal = List.of(new TahoeClassificationOverlap.VocalRegion(200.0, 201.0, 1));
+        // 1) First Class (107 BPM) -> Glamorous (131 BPM) Filtered Style 12 (26B131 base=20.0).
+        var fcEvents = barTrack(76, 130.42, 58, 2.244375, new int[]{2, 74});
+        var glamEvents = barTrack(40, 8.53, 4, 1.831875, new int[]{0, 16});
+        var fcStable = List.of(new TahoeFlexEvent.StableRange(0, 0, fcEvents.get(0).time(), 76));
+        var fcSeg = List.of(new TahoeDuration.TempoSegment(0, 77, 107.0));
+        var glamStable = List.of(new TahoeFlexEvent.StableRange(0, 0, glamEvents.get(0).time(), 40));
+        var glamSeg = List.of(new TahoeDuration.TempoSegment(0, 41, 131.0));
+        var glamLoud = loudnessBuf(new double[][]{{20.0, -9.56861264}, {50.0, -10.0}});
+        var fcRes = TahoePlanner27.planBeatMatched(
+                129.0, fcEvents, fcStable, fcSeg, 173.948, 107.0, Set.of(14), List.of(),
+                glamEvents, glamStable, glamSeg, 246.587, 131.0, Set.of(18), dummyVocal,
+                null, glamLoud, 2, null, 0, 0, null, null);
+        if (fcRes == null || fcRes.styleId() != 12) {
+            throw new AssertionError("Expected Core 27 Filtered Style 12 for First Class->Glamorous, got " + fcRes);
+        }
+        checkClose(19.26571528, fcRes.score(), "Core 27 Style 12 First Class->Glamorous score");
+        if (Math.abs(fcRes.candidate().incoming().start() - 8.53) > 1e-3
+                || Math.abs(fcRes.candidate().incoming().end() - 37.84) > 1e-3) {
+            throw new AssertionError("Unexpected Style 12 incoming region: " + fcRes.candidate().incoming());
+        }
+        // Short 16-bar track cannot satisfy Style 12's +4 bar shift (must return null, never 8-bar).
+        var glamShort = barTrack(16, 8.53, 4, 1.831875, new int[]{0, 16});
+        var fcShortRes = TahoePlanner27.planBeatMatched(
+                129.0, fcEvents, fcStable, fcSeg, 173.948, 107.0, Set.of(14), List.of(),
+                glamShort, List.of(new TahoeFlexEvent.StableRange(0, 0, glamShort.get(0).time(), 16)),
+                List.of(new TahoeDuration.TempoSegment(0, 17, 131.0)), 246.587, 131.0, Set.of(18), dummyVocal,
+                null, glamLoud, 2, null, 0, 0, null, null);
+        if (fcShortRes != null) {
+            throw new AssertionError("Style 12 without full shifted 16-bar span must return null, got " + fcShortRes);
+        }
+
+        // 2) Style 9 vocal clash gate (Filtered 120 -> 120 BPM, tonalityTag=1).
+        var lead120 = barTrack(80, 0.0, 0, 2.0, new int[]{0, 8, 64, 72});
+        var follow120 = barTrack(40, 0.0, 0, 2.0, new int[]{0, 16});
+        var lStable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 80));
+        var lSeg = List.of(new TahoeDuration.TempoSegment(0, 81, 120.0));
+        var fStable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 40));
+        var fSeg = List.of(new TahoeDuration.TempoSegment(0, 41, 120.0));
+        var clash = List.of(new TahoeClassificationOverlap.VocalRegion(0.0, 200.0, 4));
+        var clashRes = TahoePlanner27.planBeatMatched(
+                120.0, lead120, lStable, lSeg, 165.0, 120.0, Set.of(14), clash,
+                follow120, fStable, fSeg, 165.0, 120.0, Set.of(18), clash,
+                null, null, 0, null, 0, 1, null, null);
+        if (clashRes == null || clashRes.styleId() != 8) {
+            throw new AssertionError("Style 9 vocal clash must disqualify Style 9 and keep Style 8, got " + clashRes);
+        }
+        checkClose(20.0 + 0.001 * (clashRes.candidate().outgoing().end() - clashRes.candidate().incoming().end()),
+                clashRes.score(), "Core 27 Style 8 score");
+
+        // 3) Pop 16 (out 0, in +2) & Pop 20 (out +2, in +1): base=50.0, outLoud > -15 dB, offset=-0.50/-0.25.
+        var popOut16 = barTrack(96, 0.0, 0, 2.0, new int[]{0, 8, 80, 96});
+        var popIn = barTrack(40, 0.0, 0, 2.0, new int[]{0, 8});
+        var popOut16Stable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 96));
+        var popOut16Seg = List.of(new TahoeDuration.TempoSegment(0, 97, 120.0));
+        var popLoudOk = loudnessBuf(new double[][]{{184.0, -10.0}, {188.0, -10.0}, {192.0, -10.0}, {196.0, -10.0}});
+        var popLoudLow = loudnessBuf(new double[][]{{184.0, -16.0}, {188.0, -16.0}, {192.0, -16.0}, {196.0, -16.0}});
+        var popFollowLoud = loudnessBuf(new double[][]{{10.0, -8.0}, {20.0, -10.0}});
+        var p16 = TahoePlanner27.planBeatMatched(
+                182.0, popOut16, popOut16Stable, popOut16Seg, 200.0, 120.0, Set.of(14), List.of(),
+                popIn, fStable, fSeg, 200.0, 120.0, Set.of(14), dummyVocal,
+                popLoudOk, popFollowLoud, 2, null, 0, 0, null, null);
+        if (p16 == null || p16.styleId() != 16) {
+            throw new AssertionError("Expected Pop Style 16 when out+2 exceeds 96 bars, got " + p16);
+        }
+        checkClose(184.0, p16.candidate().outgoing().start(), "Style 16 outgoing start (shift 0)");
+        checkClose(192.0, p16.candidate().outgoing().end(), "Style 16 outgoing end (shift 0)");
+        checkClose(12.0, p16.candidate().incoming().start(), "Style 16 incoming start (shift +2)");
+        checkClose(20.0, p16.candidate().incoming().end(), "Style 16 incoming end (shift +2)");
+        checkClose(40.172, p16.score(), "Style 16 base=50.0 * offset(-0.50) ratio=0.80");
+
+        var p16Low = TahoePlanner27.planBeatMatched(
+                182.0, popOut16, popOut16Stable, popOut16Seg, 200.0, 120.0, Set.of(14), List.of(),
+                popIn, fStable, fSeg, 200.0, 120.0, Set.of(14), dummyVocal,
+                popLoudLow, popFollowLoud, 2, null, 0, 0, null, null);
+        if (p16Low != null) {
+            throw new AssertionError("Pop with outgoing loudness <= -15 dB must return null, got " + p16Low);
+        }
+
+        // Force Style 20 only: [160..192] passes |slope|<1, [184..192] averages -15.2 dB (fails S16), [188..196] averages -14.0 dB (passes S20).
+        var popOut20 = barTrack(98, 0.0, 0, 2.0, new int[]{0, 8, 80, 96});
+        var popOut20Stable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 98));
+        var popOut20Seg = List.of(new TahoeDuration.TempoSegment(0, 99, 120.0));
+        var popLoudS20 = loudnessBuf(new double[][]{
+                {160.0, -14.0}, {168.0, -14.0}, {176.0, -14.0},
+                {184.0, -17.0}, {186.0, -17.0},
+                {188.0, -14.0}, {190.0, -14.0}, {192.0, -14.0}, {196.0, -14.0}});
+        var p20 = TahoePlanner27.planBeatMatched(
+                182.0, popOut20, popOut20Stable, popOut20Seg, 200.0, 120.0, Set.of(14), List.of(),
+                popIn, fStable, fSeg, 200.0, 120.0, Set.of(14), dummyVocal,
+                popLoudS20, popFollowLoud, 2, null, 0, 0, null, null);
+        if (p20 == null || p20.styleId() != 20) {
+            throw new AssertionError("Expected Pop Style 20 when S16 fails -15 dB gate, got " + p20);
+        }
+        checkClose(188.0, p20.candidate().outgoing().start(), "Style 20 outgoing start (shift +2)");
+        checkClose(196.0, p20.candidate().outgoing().end(), "Style 20 outgoing end (shift +2)");
+        checkClose(10.0, p20.candidate().incoming().start(), "Style 20 incoming start (shift +1)");
+        checkClose(18.0, p20.candidate().incoming().end(), "Style 20 incoming end (shift +1)");
+        checkClose(40.178, p20.score(), "Style 20 base=50.0 * offset(-0.25) ratio=0.80");
+    }
+
+    private static void verifyWave2Core27Regressions() {
+        // D2-02: mode=2(52,89) + main/descendants allow override across all 4 Core 27 Beat families.
+        var dance17 = new TahoeGenreRule.GenreTree("17", Set.of(), Set.of("17"));
+        var denied5NoOverride = new TahoeGenreRule.GenreTree("5", Set.of(), Set.of("5", "17"));
+        var mainOverride = new TahoeGenreRule.GenreTree("17", Set.of(), Set.of("5", "17"));
+        var descOverride = new TahoeGenreRule.GenreTree("5", Set.of("17"), Set.of("5", "17"));
+        var empty = new TahoeGenreRule.GenreTree(null, Set.of(), Set.of());
+        var pop14 = new TahoeGenreRule.GenreTree("14", Set.of(), Set.of("14"));
+        var hh18 = new TahoeGenreRule.GenreTree("18", Set.of(), Set.of("18"));
+        if (TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_DANCE, denied5NoOverride, dance17)
+                || !TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_DANCE, mainOverride, dance17)
+                || !TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_DANCE, descOverride, dance17)
+                || TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_DANCE, null, dance17)
+                || TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_DANCE, empty, dance17)) {
+            throw new AssertionError("D2-02 Dance mode=2 + override check failed");
+        }
+        if (TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, pop14, pop14)
+                || !TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, pop14, hh18)
+                || !TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, pop14, pop14)) {
+            throw new AssertionError("D2-02 Filtered/Pop pure-Pop exclusion failed");
+        }
+        if (TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP,
+                new TahoeGenreRule.GenreTree("5", Set.of(), Set.of("5", "18")), hh18)
+                || TahoePlanner27.allowsStrategy(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP,
+                new TahoeGenreRule.GenreTree("5", Set.of(), Set.of("5", "14")), pop14)) {
+            throw new AssertionError("D2-02 HipHop/Pop must enforce mode=2 deny");
+        }
+
+        // D2-07 / D4-05 / D4-07: Dance Style 17 requires identical tonality bit (2),
+        // rejects Style 9 bit (1), and applies trailing loudness even on instrumental tracks.
+        var danceLead = barTrack(96, 0.0, 0, 2.0, new int[]{0, 8, 80});
+        var danceFollow = barTrack(40, 0.0, 0, 2.0, new int[]{0, 16});
+        var dlStable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 96));
+        var dlSeg = List.of(new TahoeDuration.TempoSegment(0, 97, 120.0));
+        var dfStable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 40));
+        var dfSeg = List.of(new TahoeDuration.TempoSegment(0, 41, 120.0));
+        var danceLoud = loudnessBuf(new double[][]{{10.0, -8.0}, {24.0, -8.0}, {40.0, -10.0}, {56.0, -10.0}});
+        var danceClash = List.of(new TahoeClassificationOverlap.VocalRegion(0.0, 200.0, 4));
+        var d19 = TahoePlanner27.planBeatMatched(
+                120.0, danceLead, dlStable, dlSeg, 200.0, 120.0, dance17, danceClash,
+                danceFollow, dfStable, dfSeg, 203.0, 120.0, dance17, danceClash,
+                null, danceLoud, 4, null, 0, TahoePlanner27.TONALITY_STYLE9_COMPATIBLE, null, null);
+        if (d19 == null || d19.styleId() != 19) {
+            throw new AssertionError("Style 17 must reject Style 9 compatible-only tonality tag, got " + d19);
+        }
+        var d17 = TahoePlanner27.planBeatMatched(
+                120.0, danceLead, dlStable, dlSeg, 200.0, 120.0, dance17, List.of(),
+                danceFollow, dfStable, dfSeg, 203.0, 120.0, dance17, List.of(),
+                null, danceLoud, 4, null, 0, TahoePlanner27.TONALITY_STYLE17_IDENTICAL, null, null);
+        if (d17 == null || d17.styleId() != 17) {
+            throw new AssertionError("Style 17 must accept identical tonality bit (2), got " + d17);
+        }
+        checkClose(60.160, d17.score(), "D4-05/D4-07 Style 17 instrumental score (75 * 0.80 + 0.160)");
+
+        // D4-04 / D4-07: Hip-Hop Style 18 3-bar incoming scales by scaledInBars/4 (0.75) without vocals.
+        var hhOut18 = barTrack(96, 0.0, 0, 2.0, new int[]{0, 8, 80, 96});
+        var hhOut18Stable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 96));
+        var hhOut18Seg = List.of(new TahoeDuration.TempoSegment(0, 97, 120.0));
+        var hhIn3 = barTrack(40, 0.0, 0, 2.0, new int[]{3});
+        var hhIn3Loud = loudnessBuf(new double[][]{{2.0, -8.0}, {8.0, -10.0}});
+        var h18 = TahoePlanner27.planBeatMatched(
+                182.0, hhOut18, hhOut18Stable, hhOut18Seg, 200.0, 120.0, hh18, List.of(),
+                hhIn3, dfStable, dfSeg, 200.0, 120.0, hh18, List.of(),
+                null, hhIn3Loud, 2, null, 0, 0, null, null);
+        if (h18 == null || h18.styleId() != 18) {
+            throw new AssertionError("Expected Hip-Hop Style 18 (out+1 exceeds 96 bars), got " + h18);
+        }
+        checkClose(60.186, h18.score(), "D4-04/D4-07 Style 18 3-bar score (100 * 0.75 * 0.80 + 0.186)");
+
+        // D4-04: Hip-Hop Style 15 (out+1, in+1) uses offset=-0.25 ([8..16]/[16..24]) instead of [10..18].
+        var hhOut15 = barTrack(97, 0.0, 0, 2.0, new int[]{0, 8, 80, 96});
+        var hhOut15Stable = List.of(new TahoeFlexEvent.StableRange(0, 0, 0.0, 97));
+        var hhOut15Seg = List.of(new TahoeDuration.TempoSegment(0, 98, 120.0));
+        var hhIn4 = barTrack(40, 0.0, 0, 2.0, new int[]{0, 8});
+        var hhOffsetLoud = loudnessBuf(new double[][]{{8.5, -4.0}, {14.0, -10.0}, {20.0, -10.0}});
+        var h15 = TahoePlanner27.planBeatMatched(
+                186.0, hhOut15, hhOut15Stable, hhOut15Seg, 200.0, 120.0, hh18, List.of(),
+                hhIn4, dfStable, dfSeg, 200.0, 120.0, hh18, List.of(),
+                null, hhOffsetLoud, 3, null, 0, 0, null, null);
+        if (h15 == null || h15.styleId() != 15) {
+            throw new AssertionError("Expected Hip-Hop Style 15 when minOutgoingStart=186 rejects S18, got " + h15);
+        }
+        checkClose(186.0, h15.candidate().outgoing().start(), "Style 15 outgoing start (shift +1)");
+        checkClose(10.0, h15.candidate().incoming().start(), "Style 15 incoming start (shift +1)");
+        checkClose(70.176, h15.score(), "D4-04 Style 15 offset(-0.25) score (100 * 0.70 + 0.176)");
+
+        // D1-08: implied trailing downbeat (Core 27 only) appends when trailingBeats == beatsPerBar - 1 && <= dur.
+        var trailing4 = List.of(
+                new TahoeFlexEvent(0.0, 1, 0.9),
+                new TahoeFlexEvent(0.5, 0, 0.5),
+                new TahoeFlexEvent(1.0, 0, 0.5),
+                new TahoeFlexEvent(1.5, 0, 0.5),
+                new TahoeFlexEvent(2.0, 1, 0.9),
+                new TahoeFlexEvent(2.5, 0, 0.5),
+                new TahoeFlexEvent(3.0, 0, 0.5),
+                new TahoeFlexEvent(3.5, 0, 0.5));
+        var extOk = TahoeFlexEvent.withImpliedTrailingDownbeat27(trailing4, 4.5);
+        if (extOk.size() != 9 || extOk.get(8).scale() != 1 || Math.abs(extOk.get(8).time() - 4.0) > 1e-9) {
+            throw new AssertionError("D1-08 must append implied trailing downbeat at 4.0s, got " + extOk);
+        }
+        var extPast = TahoeFlexEvent.withImpliedTrailingDownbeat27(trailing4, 3.8);
+        if (extPast.size() != 8) {
+            throw new AssertionError("D1-08 must not append implied downbeat past songDuration");
+        }
+        // C27-10: when trailingBeats > beatsPerBar - 1, promote existing beat at lastDownbeat + beatsPerBar.
+        var trailing5 = new ArrayList<>(trailing4);
+        trailing5.add(new TahoeFlexEvent(4.0, 0, 0.5));
+        var promoted = TahoeFlexEvent.withImpliedTrailingDownbeat27(trailing5, 4.5);
+        if (promoted.size() != 9 || promoted.get(8).scale() != 1) {
+            throw new AssertionError("C27-10 must promote existing beat at lastDownbeat+beatsPerBar, got " + promoted);
+        }
+
+        // D4-06: selectWeighted breaks exact score ties by styleId ascending independent of input order.
+        var tieLane = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(0, 1, 0, 1, 0, 1)));
+        var tieSched = new TahoeDuration.ScheduleProbe(0, tieLane, tieLane);
+        var tieA = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 18, 50.0, null, List.of(), List.of(), tieSched);
+        var tieB = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 15, 50.0, null, List.of(), List.of(), tieSched);
+        if (TahoePlanner27.selectWeighted(0L, List.of(tieA, tieB)).styleId() != 15) {
+            throw new AssertionError("D4-06 exact score tie must order lower styleId (15) first");
+        }
+        // C27-17: all resolved lane ramps must be clamped within [regionStartSec, regionEndSec].
+        for (int sid : new int[]{8, 9, 12, 15, 16, 17, 18, 19, 20}) {
+            var def = TahoeStyleCatalog27.byId(sid);
+            for (boolean outLane : new boolean[]{true, false}) {
+                for (var r : TahoeStyleCatalog27.resolveLaneRamps(def, outLane, 100.0, 108.0, 120.0, 0.5)) {
+                    if (r.startSec() < 100.0 - 1e-9 || r.endSec() > 108.0 + 1e-9 || r.endSec() < r.startSec() - 1e-9) {
+                        throw new AssertionError("C27-17 ramp out of region bounds for style " + sid + ": " + r);
+                    }
+                }
+            }
+        }
+        // C26-15: arming TahoeLaneDsp at a non-zero position must seed initial gain immediately.
+        var laneDsp = new TahoeLaneDsp(2, 48000);
+        laneDsp.process(new float[256], 128); // advance position to 128 (non-zero)
+        var tl = TahoeLaneTimeline.of(List.of(
+                new TahoeLaneTimeline.Key(128, 0.0, 0.0, 0.0),
+                new TahoeLaneTimeline.Key(48000, 1.0, 0.0, 0.0)));
+        laneDsp.setTimeline(tl);
+        laneDsp.setTimelinePosition(128, 1.0);
+        var buf = new float[256];
+        Arrays.fill(buf, 1.0f);
+        laneDsp.process(buf, 128);
+        if (Math.abs(buf[0]) > 1e-3f) {
+            throw new AssertionError("C26-15 non-zero timeline arm must seed initial gain=0, got sample0=" + buf[0]);
+        }
+
+        // Repeater buffer sizing & smooth entry: 45 BPM 2-beat loop must not clip repBufL,
+        // and loop entry must crossfade smoothly (no instantaneous dry->wet step on capture end).
+        var repRamps = List.of(
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_beats_per_minute",
+                        0.0, 10.0, 45.0, 45.0, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
+                        0.0, 10.0, 1.0, 1.0, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate",
+                        0.0, 10.0, 2.0, 2.0, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_mix",
+                        0.0, 10.0, 1.0, 1.0, TahoeStyleCatalog27.Curve.LINEAR));
+        var repDsp = new TahoeDsp27(8000, repRamps);
+        // 2 beats at 45 BPM, 8000 Hz = 21333 frames (> 2.5s maxDelaySamples=20000).
+        int loopFrames = (int) Math.round(2.0 * 60.0 * 8000.0 / 45.0);
+        float[] repPcm = new float[(loopFrames + 500) * 2];
+        for (int k = 100; k < 120; k++) {
+            repPcm[k * 2] = 0.8f;
+            repPcm[k * 2 + 1] = 0.8f;
+        }
+        repDsp.processStereo(repPcm, 0, loopFrames + 500, 0.0, 1.0);
+        float echoed = Math.abs(repPcm[(loopFrames + 110) * 2]);
+        if (echoed < 0.4f) {
+            throw new AssertionError("45 BPM 2-beat repeater must allocate full buffer without clipping, got echoed=" + echoed);
         }
     }
 }

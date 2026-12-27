@@ -9,6 +9,6 @@ public final class FilterAdmission {
         return (encoding == AudioFormatInfo.ENCODING_PCM_16BIT
                 || encoding == AudioFormatInfo.ENCODING_PCM_FLOAT)
                 && rate >= TahoeAudioQuality.MIN_RATE && rate <= TahoeAudioQuality.MAX_RATE
-                && channels >= 1 && channels <= 2;
+                && channels >= 1 && channels <= TahoeAudioQuality.MAX_CHANNELS;
     }
 }

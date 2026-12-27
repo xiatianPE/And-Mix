@@ -139,6 +139,10 @@ class AutoMixUiController(private val appContext: Context) {
         private set
     var coreNativeCrossFadeOn by mutableStateOf(true)
         private set
+    var coreHiResLosslessOn by mutableStateOf(false)
+        private set
+    var coreDolbyAtmosOn by mutableStateOf(false)
+        private set
     var coreVolMode by mutableStateOf(ModuleSettings.VOL_MODE_HARDWARE)
         private set
     var coreVolPercent by mutableStateOf(DacVolumeStore.DEFAULT_NEW_DAC_PERCENT)
@@ -185,14 +189,26 @@ class AutoMixUiController(private val appContext: Context) {
             else -> InjectionStatusKind.NOT_INJECTED
         }
 
+    val exclusiveLockedByDolby: Boolean
+        get() = coreRunning && coreDolbyAtmosOn
+
     val canToggleExclusive: Boolean
-        get() = coreRunning && detectedDacName != null
+        get() = coreRunning && detectedDacName != null && !exclusiveLockedByDolby
 
     val effectiveExclusive: Boolean
         get() = canToggleExclusive && coreExclusiveActive
 
+    val autoMixLockedByHiRes: Boolean
+        get() = coreRunning && coreHiResLosslessOn
+
+    val effectiveAutoMix: Boolean
+        get() = !autoMixLockedByHiRes && snapshot.autoMix()
+
+    val effectiveAutoMixMode: String
+        get() = if (autoMixLockedByHiRes) ModuleSettings.MODE_NATIVE else snapshot.autoMixMode()
+
     val hqLocked: Boolean
-        get() = effectiveExclusive && (snapshot.autoMix() || coreNativeCrossFadeOn)
+        get() = effectiveExclusive && (effectiveAutoMix || coreNativeCrossFadeOn)
 
     val effectiveHqResample: Boolean
         get() = hqLocked || snapshot.hqResample()
@@ -256,6 +272,7 @@ class AutoMixUiController(private val appContext: Context) {
     }
 
     fun updateAutoMixMode(mode: String) {
+        if (autoMixLockedByHiRes) return
         val amOn = !ModuleSettings.MODE_NATIVE.equals(mode, ignoreCase = true)
         val next = ModuleSettings.Snapshot(
             amOn,
@@ -294,7 +311,7 @@ class AutoMixUiController(private val appContext: Context) {
         coreExclusiveActive = enabled
         val next = ModuleSettings.Snapshot(
             snapshot.autoMix(),
-            snapshot.hqResample() || (enabled && (snapshot.autoMix() || coreNativeCrossFadeOn)),
+            snapshot.hqResample() || (enabled && (effectiveAutoMix || coreNativeCrossFadeOn)),
             enabled,
             snapshot.presetRate(),
             snapshot.exclusiveRate(),
@@ -472,6 +489,8 @@ class AutoMixUiController(private val appContext: Context) {
                 coreExclusiveMode = intent.getStringExtra(ModuleSettings.EXTRA_EXCLUSIVE_MODE) ?: "none"
                 coreUsbGranted = intent.getBooleanExtra(ModuleSettings.EXTRA_USB_GRANTED, false)
                 coreNativeCrossFadeOn = intent.getBooleanExtra(ModuleSettings.EXTRA_NATIVE_CROSSFADE_ON, true)
+                coreHiResLosslessOn = intent.getBooleanExtra(ModuleSettings.EXTRA_HIRES_LOSSLESS_ON, false)
+                coreDolbyAtmosOn = intent.getBooleanExtra(ModuleSettings.EXTRA_DOLBY_ATMOS_ON, false)
                 intent.getStringExtra(ModuleSettings.EXTRA_VOL_MODE)?.takeIf { it.isNotEmpty() }?.let {
                     coreVolMode = it
                 }

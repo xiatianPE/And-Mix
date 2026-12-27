@@ -28,11 +28,12 @@ final class TahoeTransitionPlans {
 
     private static TahoeDuration.GainRamp gain(TahoeDuration.GaplessGain gain, double laneStart) {
         if (gain == null) return new TahoeDuration.GainRamp(0, 0, 1f, 1f);
-        // The shared gain ramp is linear. Only the original linear curve (tag 0)
-        // or a constant window can be represented without inventing a curve.
-        if (gain.curveTag() != 0 && gain.from() != gain.to()) return null;
+        int tag = gain.curveTag();
+        boolean supported = tag == 0 || tag == 1 || tag == 2
+                || tag == 64 || tag == 65 || tag == 66 || tag == 128;
+        if (!supported && gain.from() != gain.to()) return null;
         return new TahoeDuration.GainRamp(gain.start() - laneStart, gain.end() - laneStart,
-                (float) gain.from(), (float) gain.to());
+                (float) gain.from(), (float) gain.to(), tag);
     }
 
     private TahoeTransitionPlans() {}

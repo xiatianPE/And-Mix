@@ -51,13 +51,20 @@ final class TahoePolicyLedger<T> {
         revision++;
     }
     synchronized Snapshot<T> snapshot() {
-        var result = TahoePolicySelector.<T>select(algorithm -> {
-            var state = providers.get(algorithm);
-            var admission = state.admission();
-            if (!active || (admission != TahoePolicySelector.Admission.INELIGIBLE && !state.complete()))
-                admission = TahoePolicySelector.Admission.UNKNOWN;
-            return new TahoePolicySelector.Attempt<>(admission, state.candidates());
-        });
+        var result = TahoePolicySelector.<T>select(this::evaluateProvider);
         return new Snapshot<>(revision, active, Collections.unmodifiableMap(new EnumMap<>(providers)), result);
+    }
+
+    synchronized Snapshot<T> snapshotCore27(long djb2Seed) {
+        var result = TahoePolicySelector.<T>selectCore27(this::evaluateProvider, djb2Seed);
+        return new Snapshot<>(revision, active, Collections.unmodifiableMap(new EnumMap<>(providers)), result);
+    }
+
+    private TahoePolicySelector.Attempt<T> evaluateProvider(TahoePolicySelector.Algorithm algorithm) {
+        var state = providers.get(algorithm);
+        var admission = state.admission();
+        if (!active || (admission != TahoePolicySelector.Admission.INELIGIBLE && !state.complete()))
+            admission = TahoePolicySelector.Admission.UNKNOWN;
+        return new TahoePolicySelector.Attempt<>(admission, state.candidates());
     }
 }

@@ -20,15 +20,50 @@ final class TahoeDuration {
         }
     }
 
+    private static final int STORE_SAMPLE_LIMIT = 64;
     private final WeakHashMap<Object, Sample> samples = new WeakHashMap<>();
+    private final java.util.LinkedHashMap<String, Sample> samplesByStoreId =
+            new java.util.LinkedHashMap<>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Sample> eldest) {
+                    return size() > STORE_SAMPLE_LIMIT;
+                }
+            };
 
     TahoeDuration(String apkPath) {
         System.load(apkPath + "!/lib/arm64-v8a/libam_apple_schedule.so");
     }
 
+    TahoeDuration() {}
+
+    private static String storeIdOf(Object item) {
+        if (item == null) return null;
+        try {
+            Object value = item.getClass().getMethod("getSubscriptionStoreId").invoke(item);
+            if (value == null) return null;
+            String id = value.toString();
+            return id.isEmpty() ? null : id;
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            return null;
+        }
+    }
+
+    private Sample sampleFor(Object item) {
+        if (item == null) return null;
+        Sample sample = samples.get(item);
+        if (sample != null) return sample;
+        String storeId = storeIdOf(item);
+        return storeId == null ? null : samplesByStoreId.get(storeId);
+    }
+
     synchronized void observe(Object item, long metadataMs, long durationUs, boolean dynamic) {
         if (metadataMs > 0) {
-            samples.put(item, new Sample(metadataMs, dynamic ? -1 : durationUs));
+            Sample sample = new Sample(metadataMs, dynamic ? -1 : durationUs);
+            samples.put(item, sample);
+            if (!dynamic && durationUs > 0) {
+                String storeId = storeIdOf(item);
+                if (storeId != null) samplesByStoreId.put(storeId, sample);
+            }
         } else {
             samples.remove(item);
         }
@@ -39,7 +74,7 @@ final class TahoeDuration {
     }
 
     synchronized Long observedAssetDurationUs(Object item) {
-        Sample sample = samples.get(item);
+        Sample sample = sampleFor(item);
         return sample != null && sample.upstreamUs() > 0 ? sample.upstreamUs() : null;
     }
 
@@ -51,13 +86,13 @@ final class TahoeDuration {
     }
 
     synchronized Long catalogDurationUs(Object item) {
-        Sample sample = samples.get(item);
+        Sample sample = sampleFor(item);
         return sample != null && sample.metadataMs() > 0 ? sample.metadataMs() * 1000 : null;
     }
 
     /** Candidate input resolution only; qualification is a separate policy step. */
     synchronized Fallback fallbackCandidateDurations(Object lead, Object follow) {
-        Sample a = samples.get(lead), b = samples.get(follow);
+        Sample a = sampleFor(lead), b = sampleFor(follow);
         if (a == null || b == null || (a.metadataMs() <= 0 && a.upstreamUs() <= 0)
                 || (b.metadataMs() <= 0 && b.upstreamUs() <= 0)) return null;
         return new Fallback(fallbackSeconds(a.metadataMs(), a.upstreamUs()),
@@ -81,8 +116,8 @@ final class TahoeDuration {
     }
 
     synchronized Fallback fallback(Object lead, Object follow) {
-        Sample a = samples.get(lead);
-        Sample b = samples.get(follow);
+        Sample a = sampleFor(lead);
+        Sample b = sampleFor(follow);
         if (a == null || b == null || a.upstreamUs() < 2_000_000 || b.upstreamUs() < 2_000_000) {
             return null;
         }
@@ -102,8 +137,8 @@ final class TahoeDuration {
      * never bypass a known rejection. */
     synchronized Fallback fallback(Object lead, Object follow, FallbackRegions regions) {
         if (regions == null) return null;
-        Sample a = samples.get(lead);
-        Sample b = samples.get(follow);
+        Sample a = sampleFor(lead);
+        Sample b = sampleFor(follow);
         if (a == null || b == null || a.upstreamUs() < 2_000_000 || b.upstreamUs() < 2_000_000) {
             return null;
         }
@@ -117,7 +152,7 @@ final class TahoeDuration {
     }
 
     synchronized void compare(Object item, int id, String role, Consumer<String> log) {
-        Sample sample = samples.get(item);
+        Sample sample = sampleFor(item);
         if (sample != null) {
             int mask = complexities(sample.metadataMs(), sample.upstreamUs());
             double fallback = fallbackSeconds(sample.metadataMs(), sample.upstreamUs());
@@ -128,11 +163,30 @@ final class TahoeDuration {
     }
 
     synchronized int pairDurationComplexities(Object lead, Object follow) {
-        Sample outgoing = samples.get(lead);
-        Sample incoming = samples.get(follow);
+        return pairDurationComplexities(lead, follow, null, null, false, null, false, null);
+    }
+
+    static long expectedDurationMs(long metadataMs, Long catalogMs,
+                                 boolean spatial, TahoeSpatialTiming.SpatialOffsets offsets) {
+        long baseStereoMs = (catalogMs != null && catalogMs > 0L) ? catalogMs : metadataMs;
+        if (spatial && offsets != null && baseStereoMs > 0L) {
+            return Math.round(offsets.expectedSpatialDuration(baseStereoMs / 1000.0) * 1000.0);
+        }
+        return baseStereoMs;
+    }
+
+    synchronized int pairDurationComplexities(
+            Object lead, Object follow,
+            Long leadCatalogMs, Long followCatalogMs,
+            boolean leadSpatial, TahoeSpatialTiming.SpatialOffsets leadOffsets,
+            boolean followSpatial, TahoeSpatialTiming.SpatialOffsets followOffsets) {
+        Sample outgoing = sampleFor(lead);
+        Sample incoming = sampleFor(follow);
         if (outgoing == null || incoming == null) return -1;
-        return complexities(outgoing.metadataMs(), outgoing.upstreamUs())
-                & complexities(incoming.metadataMs(), incoming.upstreamUs());
+        long expectedLeadMs = expectedDurationMs(outgoing.metadataMs(), leadCatalogMs, leadSpatial, leadOffsets);
+        long expectedFollowMs = expectedDurationMs(incoming.metadataMs(), followCatalogMs, followSpatial, followOffsets);
+        return complexities(expectedLeadMs, outgoing.upstreamUs())
+                & complexities(expectedFollowMs, incoming.upstreamUs());
     }
 
     static String smartDurationAdmission(int mask) {
@@ -252,19 +306,26 @@ final class TahoeDuration {
                 last, events.get((int)last).time(), lastIndex);
     }
 
-    /** b45f4 subtracts 0xbc30 non-short ordinals; bafd0 scales incoming by
-     * the relationship. 25G83 0x27ecd1990 accepts an overlap of at least 8
-     * bars, so the matching count is the shorter of the two aligned spans;
-     * it is not an equality test. No division into seconds/bars. */
+    static long scaledBarCount(Candidate incoming, int relationship,
+                               List<TahoeFlexEvent> followEvents) {
+        if (incoming == null || relationship < 0 || relationship > 2
+                || !incoming.hasBarRange(followEvents)) return -1;
+        long follow = Math.subtractExact(incoming.lastIndex(), incoming.firstIndex());
+        if (follow < 0) return -1;
+        return relationship == 0 ? follow / 2
+                : relationship == 2 ? Math.multiplyExact(follow, 2) : follow;
+    }
+
+    /** 25G83 0x27ecd1554 / 26B131 0x2b5eb3008: returns nil (-1) unless
+     * scaledIncomingBars == outgoingBars (never Math.min). Callers enforce
+     * the >= 8 threshold (0x27ecd1990 / 0x2b5eb34ec). */
     static long matchedBarCount(Candidate outgoing, Candidate incoming, int relationship,
                                  List<TahoeFlexEvent> leadEvents, List<TahoeFlexEvent> followEvents) {
-        if (outgoing == null || incoming == null || relationship < 0 || relationship > 2
-                || !outgoing.hasBarRange(leadEvents) || !incoming.hasBarRange(followEvents)) return -1;
+        if (outgoing == null || !outgoing.hasBarRange(leadEvents)) return -1;
         long lead = Math.subtractExact(outgoing.lastIndex(), outgoing.firstIndex());
-        long follow = Math.subtractExact(incoming.lastIndex(), incoming.firstIndex());
-        if (lead < 0 || follow < 0) return -1;
-        follow = relationship == 0 ? follow / 2 : relationship == 2 ? Math.multiplyExact(follow,2) : follow;
-        return Math.min(lead, follow);
+        long scaledFollow = scaledBarCount(incoming, relationship, followEvents);
+        if (lead < 0 || scaledFollow < 0 || scaledFollow != lead) return -1;
+        return lead;
     }
 
     record CandidateTempos(ByteBuffer input, int count) {
@@ -451,6 +512,44 @@ final class TahoeDuration {
             return seconds >= step.songStart() ? step : null;
         }
 
+        ScheduleLane shiftedBy(double songDelta) {
+            if (!Double.isFinite(songDelta) || Math.abs(songDelta) < 1e-9) return this;
+            var shifted = new ArrayList<ScheduleStep>(schedule.size());
+            for (var s : schedule) {
+                shifted.add(new ScheduleStep(s.songStart() + songDelta, s.songEnd() + songDelta,
+                        s.stretchedStart() + songDelta, s.stretchedEnd() + songDelta,
+                        s.transitionStart(), s.transitionEnd()));
+            }
+            return new ScheduleLane(shifted);
+        }
+
+        ScheduleLane shiftedAndClamped(double songDelta, double minSong, double maxSong) {
+            if (!Double.isFinite(songDelta) || schedule.isEmpty()) return this;
+            double originT = schedule.get(0).transitionStart();
+            var shifted = new ArrayList<ScheduleStep>(schedule.size());
+            double firstKeptT = Double.NaN;
+            for (var s : schedule) {
+                double origStart = s.songStart() + songDelta;
+                double origEnd = s.songEnd() + songDelta;
+                double origSpan = origEnd - origStart;
+                double ss = Math.max(minSong, Math.min(maxSong, origStart));
+                double se = Math.max(ss, Math.min(maxSong, origEnd));
+                if (se <= ss + 1e-9) continue;
+                double fStart = origSpan > 1e-9 ? (ss - origStart) / origSpan : 0.0;
+                double fEnd = origSpan > 1e-9 ? (se - origStart) / origSpan : 1.0;
+                double origStStart = s.stretchedStart() + songDelta;
+                double origStEnd = s.stretchedEnd() + songDelta;
+                double sts = origStStart + fStart * (origStEnd - origStStart);
+                double ste = origStStart + fEnd * (origStEnd - origStStart);
+                double ts = s.transitionStart() + fStart * (s.transitionEnd() - s.transitionStart());
+                double te = s.transitionStart() + fEnd * (s.transitionEnd() - s.transitionStart());
+                if (Double.isNaN(firstKeptT)) firstKeptT = ts;
+                double tShift = firstKeptT - originT;
+                shifted.add(new ScheduleStep(ss, se, sts, ste, ts - tShift, te - tShift));
+            }
+            return shifted.isEmpty() ? this : new ScheduleLane(shifted);
+        }
+
         @Override
         public String toString() {
             if (steps() == 0) return "ScheduleLane[steps=0]";
@@ -478,11 +577,55 @@ final class TahoeDuration {
                                               int sampleBytes, int sampleRate, float highCutoff,
                                               float lowCutoff, ByteBuffer history);
 
-    record GainRamp(double start, double end, float first, float last) {
+    /** 25G83/26B131 0x27ed155d4 automation curve_tag evaluator:
+     *  0=ease-in-0.5 (1-sqrt(1-x)), 1=ease-in-2, 2=ease-in-4,
+     *  64=ease-out-0.5 (sqrt(x)), 65=ease-out-2, 66=ease-out-4, 128=linear. */
+    static double applyCurve(int curveTag, double x) {
+        double t = Math.max(0.0, Math.min(1.0, x));
+        return switch (curveTag) {
+            case 0 -> 1.0 - Math.sqrt(1.0 - t);
+            case 1 -> t * t;
+            case 2 -> {
+                double t2 = t * t;
+                yield t2 * t2;
+            }
+            case 64 -> Math.sqrt(t);
+            case 65 -> {
+                double inv = 1.0 - t;
+                yield 1.0 - inv * inv;
+            }
+            case 66 -> {
+                double inv = 1.0 - t;
+                double inv2 = inv * inv;
+                yield 1.0 - inv2 * inv2;
+            }
+            default -> t;
+        };
+    }
+
+    static int curveTagOf(TahoeStyleCatalog27.Curve curve) {
+        if (curve == null) return 128;
+        return switch (curve) {
+            case EASE_IN_05 -> 0;
+            case EASE_IN_2 -> 1;
+            case EASE_IN_4 -> 2;
+            case EASE_OUT_05 -> 64;
+            case EASE_OUT_2 -> 65;
+            case EASE_OUT_4 -> 66;
+            case LINEAR -> 128;
+        };
+    }
+
+    record GainRamp(double start, double end, float first, float last, int curveTag) {
+        GainRamp(double start, double end, float first, float last) {
+            this(start, end, first, last, 128);
+        }
+
         double atTransitionTime(double time) {
             if (time <= start) return first;
             if (time >= end) return last;
-            return first + (time - start) / (end - start) * (last - first);
+            double u = (time - start) / (end - start);
+            return first + applyCurve(curveTag, u) * (last - first);
         }
     }
 
@@ -530,12 +673,12 @@ final class TahoeDuration {
             if (effect.kind() != 0 || effect.curve() != 0) continue;
             var lane = effect.lane() == 0 ? schedule.outgoing() : schedule.incoming();
             if (lane.steps() == 0) continue;
-            // PlayerAudioFadeControl.doFadeOut/doFadeIn compare the host's
-            // period (song) clock to AudioFadeTransition.startUs/durationUs,
-            // and 25G83 stores the GAIN window in song seconds. Keep this ramp
-            // in the same song-time base: windowFor adds it to the outgoing
-            // song start. Mapping through transitionTimeAtSongTime would
-            // compress it by the beat rate and land the fade early/late.
+            // PlayerAudioFadeControl.doFadeOut/doFadeIn compare against the
+            // outgoing song clock (songStart + delta). Lane 0 is already in
+            // outgoing song seconds, while lane 1 must map [effect.start,
+            // effect.end] through lane.transitionTimeAtSongTime ->
+            // outLane.songTimeAtTransitionTime - outLane.songStart into
+            // outgoing song delta seconds.
             double start;
             double end;
             if (effect.lane() == 1 && schedule.outgoing().steps() > 0) {
@@ -661,11 +804,12 @@ final class TahoeDuration {
             int outBars = outgoingDownbeats.size() - 1;
             int inBars = incomingDownbeats.size() - 1;
             int rel = candidate.relationship() & 0x7F;
+            boolean validScale = rel != 0 || (inBars & 1) == 0;
             int scaledInBars = rel == 0 ? (inBars / 2) : (rel == 2 ? (inBars * 2) : inBars);
-            if (outBars > 0 && inBars > 0 && outBars == scaledInBars) {
+            if (validScale && outBars > 0 && inBars > 0 && outBars == scaledInBars) {
                 var aligned = TahoeStepSchedule.alignedBeatSchedule(candidate.outgoing(),
                         outgoingDownbeats, candidate.incoming(), incomingDownbeats,
-                        TahoeStepSchedule.DEFAULT_STEP_SECONDS);
+                        TahoeStepSchedule.DEFAULT_STEP_SECONDS, outgoingPrevious, incomingPrevious);
                 if (aligned != null) {
                     schedule = new ScheduleProbe(0, aligned.outgoing(), aligned.incoming());
                 }
@@ -688,13 +832,12 @@ final class TahoeDuration {
                 outgoingRates, incomingRates);
     }
 
-    /** Projects the Core 27 schedule already admitted by the selector. */
+    /** Projects the Core 27 schedule already admitted by the selector.
+     *  Derives host gain windows directly from 26B131 out_gain ramps (never
+     *  substituting Core 26 Style 8's 300 ms tail fade for Styles 15-20). */
     static TahoeBeatMatchedPlan preparedBeatPlan27(TahoePlanner27.Result res27, int leadId, int followId) {
-        var candidate = res27.candidate();
         var schedule = res27.schedule();
-        int effectTemplate = res27.styleId() == 12 ? 12 : (res27.styleId() == 9 ? 9 : 8);
-        var effects = beatMatchedEffects(effectTemplate, candidate.outgoing(), candidate.incoming());
-        var gains = effects != null ? projectStyleEightGain(effects, schedule) : List.<StyleEightGain>of();
+        var gains = projectCore27Gains(res27.outgoingRamps(), res27.incomingRamps(), schedule);
         var outgoingRates = TahoeStepSchedule.steppedRamps(schedule.outgoing());
         var incomingRates = TahoeStepSchedule.steppedRamps(schedule.incoming());
         return new TahoeBeatMatchedPlan(res27.styleId(), leadId, followId,
@@ -702,8 +845,53 @@ final class TahoeDuration {
                 Math.round(schedule.incoming().songStart() * 1_000_000),
                 Math.round(schedule.incoming().songEnd() * 1_000_000),
                 schedule.outgoing(), schedule.incoming(), gains,
-                effects != null ? effects : List.of(),
+                List.of(),
                 outgoingRates, incomingRates);
+    }
+
+    static List<StyleEightGain> projectCore27Gains(
+            List<TahoeStyleCatalog27.ResolvedRamp> outgoingRamps,
+            List<TahoeStyleCatalog27.ResolvedRamp> incomingRamps,
+            ScheduleProbe schedule) {
+        if (schedule == null || schedule.outgoing() == null || schedule.incoming() == null) {
+            return List.of();
+        }
+        var outLane = schedule.outgoing();
+        var inLane = schedule.incoming();
+        if (outLane.steps() == 0 || inLane.steps() == 0) return List.of();
+        double outBase = outLane.songStart();
+        var gains = new ArrayList<StyleEightGain>(2);
+        var outGainRamps = new ArrayList<GainRamp>();
+        if (outgoingRamps != null) {
+            for (var r : outgoingRamps) {
+                if (!"out_gain".equals(r.parameterId())) continue;
+                double start = r.startSec() - outBase;
+                double end = r.endSec() - outBase;
+                if (end < start) continue;
+                outGainRamps.add(new GainRamp(start, end, (float) r.startValue(), (float) r.endValue(),
+                        curveTagOf(r.curve())));
+            }
+        }
+        if (!outGainRamps.isEmpty()) {
+            gains.add(new StyleEightGain(0, List.copyOf(outGainRamps)));
+        }
+        var inGainRamps = new ArrayList<GainRamp>();
+        if (incomingRamps != null) {
+            for (var r : incomingRamps) {
+                if (!"out_gain".equals(r.parameterId())) continue;
+                double tStart = inLane.transitionTimeAtSongTime(r.startSec());
+                double tEnd = inLane.transitionTimeAtSongTime(r.endSec());
+                double start = outLane.songTimeAtTransitionTime(tStart) - outBase;
+                double end = outLane.songTimeAtTransitionTime(tEnd) - outBase;
+                if (end < start) continue;
+                inGainRamps.add(new GainRamp(start, end, (float) r.startValue(), (float) r.endValue(),
+                        curveTagOf(r.curve())));
+            }
+        }
+        if (!inGainRamps.isEmpty()) {
+            gains.add(new StyleEightGain(1, List.copyOf(inGainRamps)));
+        }
+        return List.copyOf(gains);
     }
 
     /** Pinned8/9/12 use the same StructuredScheduleCalculator and identical

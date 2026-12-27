@@ -35,13 +35,12 @@ final class TahoeNativeWindowBridge {
                 outDuration = Math.max(0.001, out.end() - out.start());
             }
             if (in != null) {
+                // 25G83 0x27eca9974 / 26B131 0x2b5e7d9b4: "bypa" covers the full [0.0, 1.0]
+                // alignment/time-stretch region, not the outgoing GAIN end (0.75 in Style 12).
                 if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
-                        && plan.dspRecipe27() == null
-                        && hasLaneEffect(plan, 1, 0)) {
-                    double outEnd = out != null ? windowStart + out.end() : windowEnd;
-                    double inEnd = Math.min(windowEnd, outEnd);
+                        && (plan.dspRecipe27() != null || hasLaneEffect(plan, 1, 0))) {
                     inStart = secondTrackOffset;
-                    inDuration = Math.max(0.001, inEnd - secondTrackOffset);
+                    inDuration = Math.max(0.001, windowEnd - secondTrackOffset);
                 } else {
                     inStart = windowStart + in.start();
                     inDuration = Math.max(0.001, in.end() - in.start());
@@ -82,11 +81,11 @@ final class TahoeNativeWindowBridge {
 
     static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
                       boolean smartTailHeld, boolean dsp27Armed, boolean beatDspGainArmed) {
-        if (plan != null && plan.dspRecipe27() == null
-                && plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
+        if (plan != null && plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && (lane == 0 || lane == 1)) {
-            if (beatDspGainArmed) return 1f;
-            if (lane == 1 && hasLaneEffect(plan, 1, 0)) {
+            if (plan.dspRecipe27() == null && beatDspGainArmed) return 1f;
+            if (plan.dspRecipe27() != null && dsp27Armed) return 1f;
+            if (lane == 1 && (plan.dspRecipe27() != null || hasLaneEffect(plan, 1, 0))) {
                 TahoeDuration.StyleEightGain g = laneGain(plan, 1);
                 if (g != null) return clamp(g.atTransitionTime(songDelta));
             }
@@ -110,8 +109,8 @@ final class TahoeNativeWindowBridge {
             double window = plan.regions().outgoingEnd() - plan.regions().outgoingStart();
             if (songDelta < -0.005 || songDelta > window + 0.005) return Float.NaN;
             double x = window <= 0 ? 1.0 : Math.max(0.0, Math.min(1.0, songDelta / window));
-            double angle = x * (Math.PI * 0.5);
-            return clamp(lane == 0 ? Math.cos(angle) : Math.sin(angle));
+            // 25G83/26B131 Style 1 (0x27ed155d4): outgoing ease-in-0.5 = sqrt(1-x), incoming ease-out-0.5 = sqrt(x).
+            return clamp(lane == 0 ? Math.sqrt(1.0 - x) : Math.sqrt(x));
         }
         if (plan.algorithm() != TahoePolicySelector.Algorithm.SMART) return Float.NaN;
         double window = plan.regions().outgoingEnd() - plan.regions().outgoingStart();
@@ -128,7 +127,8 @@ final class TahoeNativeWindowBridge {
         double span = end - start;
         double x = span <= 0 ? 1 : (songDelta - start) / span;
         x = Math.max(0, Math.min(1, x));
-        return clamp(gain.first() + (gain.last() - gain.first()) * x);
+        double curved = TahoeDuration.applyCurve(gain.curveTag(), x);
+        return clamp(gain.first() + (gain.last() - gain.first()) * curved);
     }
 
     private static boolean hasLaneEffect(TahoeTransitionPlan plan, int lane, int kind) {

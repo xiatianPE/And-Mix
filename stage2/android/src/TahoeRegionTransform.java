@@ -3,13 +3,14 @@ package dev.amautomix.diagnostics;
 import java.util.List;
 
 /**
- * 25G83 region-transform mutual exclusion.
+ * 25G83 region-transform classification.
  *
  * <p>{@code 0x27eccb9e0} is the Scaled orchestrator: comparison result 0
  * selects Doubled, 1 selects Copy, anything else selects Halved. The selector
  * value is the same byte written at {@code +0xa9} (our multiplier field).
- * {@code 0x27eccc0c0} Truncated is a separate path and must not be stacked on
- * the Scaled branches.
+ * In 25G83 {@code 0x27ecca9ec}, {@code 0x27eccc0c0} Truncated is stacked on top
+ * of the Scaled incoming region when preparing style spans; this helper models
+ * each step's result distinctly for unit testing.
  */
 final class TahoeRegionTransform {
     enum Kind { DOUBLED, COPY, HALVED, TRUNCATED }

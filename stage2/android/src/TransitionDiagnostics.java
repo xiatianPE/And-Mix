@@ -52,7 +52,8 @@ public final class TransitionDiagnostics extends XposedModule {
 
         SmartRequest withCandidate(int style, TahoeSmartCrossFade.StylingRegions regions) {
             if (assetDurationUs != null && TahoeSmartCrossFade.outgoingAfterPlacement(
-                    regions, outgoingUs, assetDurationUs / 1_000_000.0)
+                    regions, outgoingUs, assetDurationUs / 1_000_000.0,
+                    TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS)
                     != TahoeSmartCrossFade.AfterPlacement.ALLOWED) return this;
             return new SmartRequest(sequence, lead, follow, outgoingUs, assetDurationUs,
                                     new SmartCandidate(sequence, style, lead, follow, regions));
@@ -145,7 +146,8 @@ public final class TransitionDiagnostics extends XposedModule {
             this.sampleRate = sampleRate;
             var candidate = binding.candidate();
             var regions = candidate.regions();
-            shadow = new TahoeSmartPcm(candidate.style(), sampleRate,
+            int ch = (track != null && track.getChannelCount() > 0) ? track.getChannelCount() : 2;
+            shadow = new TahoeSmartPcm(candidate.style(), sampleRate, ch,
                     regions.outgoingStart(), regions.outgoingEnd(),
                     regions.incomingStart(), regions.incomingEnd());
         }
@@ -248,7 +250,7 @@ public final class TransitionDiagnostics extends XposedModule {
                 1635L, "7.1.0",
                 "l9h", "jze", "qwh", "lzh", "lzh$a", "ozh", "rt2",
                 "b", "d", "I", "g", "j",
-                "c2j", "q2j", "l", "pb9", "c", "w8a", "i46", "hk5",
+                "c2j", "q2j", "k", "pb9", "c", "w8a", "i46", "hk5",
                 "t2j", "w8a", "eba", "nca", "h", "kba",
                 "vf1", "n6k", "dx4");
 
@@ -358,6 +360,7 @@ public final class TransitionDiagnostics extends XposedModule {
     private static Method NATIVE_TRANSITION_START, NATIVE_TRANSITION_DURATION;
     private static java.lang.reflect.Field FADE_RENDERERS_FIELD;
     private static java.lang.reflect.Field RENDERER_AUDIO_SINK_FIELD;
+    private static volatile java.lang.reflect.Field MEDIA_CODEC_AUDIO_SINK_FIELD;
     private static java.lang.reflect.Field SINK_AUDIO_TRACK_FIELD;
     private static java.lang.reflect.Field NATIVE_FADE_OUT_PERIOD;
     private static java.lang.reflect.Field NATIVE_FADE_IN_PERIOD;
@@ -384,6 +387,9 @@ public final class TransitionDiagnostics extends XposedModule {
     private static volatile java.io.File flexLocalDataDir;
     private final java.util.Set<String> flexDiskChecked =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final java.util.Set<String> vocalDiskChecked =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final AtomicBoolean vocalStreamMissedLogged = new AtomicBoolean();
     private final java.util.Set<String> flexOnlineRefreshed =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     // Initialization from entrance release to the first AudioTrack.play on the A2DP fixture.
@@ -404,6 +410,9 @@ public final class TransitionDiagnostics extends XposedModule {
     /** 25G83 SongAttributes.supportsSmartTransitions (+0x184) keyed by catalog song id. */
     private final android.util.LruCache<String, Boolean> smartTransitionsSupportBySong =
             new android.util.LruCache<>(64);
+    /** 25G83/26B131 SongAttributes.spatialOffsets keyed by catalog song id. */
+    private final android.util.LruCache<String, TahoeSpatialTiming.SpatialOffsets> spatialOffsetsBySong =
+            new android.util.LruCache<>(64);
     private final AtomicBoolean candidateProbeRunning = new AtomicBoolean();
     private PendingCandidatePair pendingCandidatePair;
     /** Last submitted pair, retained solely so late vocal/genre analysis can
@@ -412,6 +421,8 @@ public final class TransitionDiagnostics extends XposedModule {
     private volatile TahoeBeatMatchedPlan beatMatchedPlan;
     // Shared across module instances; sink identity is process-wide.
     private static final Map<Object, String> SINK_FORMATS =
+            java.util.Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Integer> SINK_CHANNELS =
             java.util.Collections.synchronizedMap(new WeakHashMap<>());
     /** Sink to module processor, filled in at setListener time. Used to push the
      *  hi-res rate curve into the module for the macOS-style path. */
@@ -497,13 +508,18 @@ public final class TransitionDiagnostics extends XposedModule {
          *  a pair never publishes Smart first and Beat second. */
         boolean beatConcluded;
         TahoeMusicalInput leadMusic, followMusic;
+        boolean leadTempoObserved, followTempoObserved;
+        int leadTempoSegmentCount = -1;
         Double leadFirstBpm, followFirstBpm;
         Long leadTimeSignature, followTimeSignature;
         TahoeGenreRule.GenreTree leadGenre, followGenre;
         String leadGenreStatus = "unresolved", followGenreStatus = "unresolved";
         PolicySession(PlacementRequest placement, TahoePolicyLedger<PolicyPayload> ledger) {
             this.placement = placement; this.ledger = ledger;
-            request = TahoePolicyRequest.naturalFullComplexity(placement.outgoingUs(), placement.assetDurationUs(), placement.incomingAssetDurationUs());
+            request = TahoePolicyRequest.naturalFullComplexity(
+                    placement.outgoingUs(), placement.assetDurationUs(),
+                    placement.incomingAssetDurationUs(),
+                    TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS);
         }
         PlacementRequest placement() { return placement; }
         TahoePolicyLedger<PolicyPayload> ledger() { return ledger; }
@@ -513,10 +529,10 @@ public final class TransitionDiagnostics extends XposedModule {
                     tempoSpecific(), timeSignatureSpecific());
         }
         Boolean tempoSpecific() {
-            if (leadFirstBpm == null || followFirstBpm == null) return null;
-            int relationship = TahoeDuration.tempoCompatibilityRelationship(
-                    leadFirstBpm, followFirstBpm, 1);
-            return TahoeBeatCompatibility.tempoCompatible(relationship);
+            return TahoeBeatCompatibility.tempoPreGate(
+                    leadTempoObserved, followTempoObserved,
+                    leadTempoSegmentCount, leadFirstBpm, followFirstBpm,
+                    (lead, follow) -> TahoeDuration.tempoCompatibilityRelationship(lead, follow, 1));
         }
         Boolean timeSignatureSpecific() {
             // A structure without two usable downbeats has no time-signature
@@ -526,26 +542,23 @@ public final class TransitionDiagnostics extends XposedModule {
                     leadTimeSignature, followTimeSignature);
         }
         Boolean genre(TahoePolicySelector.Algorithm algorithm) {
-            if (algorithm == TahoePolicySelector.Algorithm.BEAT_MATCHED
-                    && Boolean.TRUE.equals(beatProposalReady)) return Boolean.TRUE;
-            // The original optional-feature gates treat an *absent* value as
-            // passing (see acousticness/danceability).  A completed observation
-            // that found no genre is absence, not pending evidence; only an
-            // unfinished/incomplete observation may hold the decision.
-            boolean leadAbsent = "genre-not-observed".equals(leadGenreStatus);
-            boolean followAbsent = "genre-not-observed".equals(followGenreStatus);
+            return genre(algorithm, false);
+        }
+        Boolean genre(TahoePolicySelector.Algorithm algorithm, boolean core27) {
+            // 25G83 0x27ece3810 rejects absent genres on all 4 strategies;
+            // 26B131 0x2dccda940 allows absent genres on mode=1 (Fallback) only.
+            boolean leadAbsent = "genre-not-observed".equals(leadGenreStatus)
+                    || "no-genre-ids".equals(leadGenreStatus);
+            boolean followAbsent = "genre-not-observed".equals(followGenreStatus)
+                    || "no-genre-ids".equals(followGenreStatus);
             if (leadGenre == null && !leadAbsent) return null;
             if (followGenre == null && !followAbsent) return null;
-            if (leadGenre == null || followGenre == null) return Boolean.TRUE;
+            if (leadGenre == null || followGenre == null) {
+                return TahoeGenreRule.allowsAbsent(algorithm, core27);
+            }
             return TahoeGenreRule.allows(algorithm, leadGenre, followGenre);
         }
         Boolean analysis(TahoePolicySelector.Algorithm algorithm) {
-            // The beat selector already produced a resolved style-8 schedule
-            // (tempo relationship SAME|STRETCHED, bar scaling). That is stronger
-            // evidence than the first-segment tempo/time-signature pre-gate,
-            // which reads 138/180 and 7/3 instead of the candidate's values.
-            if (algorithm == TahoePolicySelector.Algorithm.BEAT_MATCHED
-                    && Boolean.TRUE.equals(beatProposalReady)) return Boolean.TRUE;
             return TahoePolicyQualification.analysisPrerequisites(algorithm,
                     leadStructure, followStructure, leadLoudness, followLoudness, beatSpecific());
         }
@@ -653,6 +666,13 @@ public final class TransitionDiagnostics extends XposedModule {
         synchronized (latestPlacements) {
             var session = allStylePolicies.get(placement.control());
             if (!isCurrentPlacement(placement) || session == null || session.placement() != placement) return;
+            if (lead != null) {
+                session.leadTempoObserved = true;
+                session.leadTempoSegmentCount = lead.segments().size();
+            }
+            if (follow != null) {
+                session.followTempoObserved = true;
+            }
             session.leadFirstBpm = firstBpm(lead);
             session.followFirstBpm = firstBpm(follow);
             session.leadTimeSignature = lead == null ? null : TahoeFlexEvent.firstTimeSignature(lead.events());
@@ -677,12 +697,13 @@ public final class TransitionDiagnostics extends XposedModule {
         return tempo != null ? tempo : fallbackTempoBySong.get(storeId);
     }
 
-    private boolean loadFlexLocalDataIfPresent(String storeId) {
-        if (storeId == null || !storeId.matches("[0-9]{1,20}")) return false;
-        if (flexTempoBySong.get(storeId) != null) return true;
+    private final java.util.Set<String> metaDiskChecked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> spatialMetaFetched = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private void loadMetaLocalDataIfPresent(String storeId) {
+        if (storeId == null || !storeId.matches("[0-9]{1,20}")) return;
         java.io.File dir = flexLocalDataDir;
-        if (dir == null || !flexDiskChecked.add(storeId)) return false;
-        // Load companion catalog metadata (duration + genres) first if present.
+        if (dir == null || !metaDiskChecked.add(storeId)) return;
         java.io.File metaFile = new java.io.File(dir, storeId + "_meta.json");
         if (metaFile.isFile() && metaFile.length() > 0 && metaFile.length() <= 1024 * 1024) {
             try {
@@ -693,6 +714,14 @@ public final class TransitionDiagnostics extends XposedModule {
                 // Best effort only.
             }
         }
+    }
+
+    private boolean loadFlexLocalDataIfPresent(String storeId) {
+        if (storeId == null || !storeId.matches("[0-9]{1,20}")) return false;
+        loadMetaLocalDataIfPresent(storeId);
+        if (flexTempoBySong.get(storeId) != null) return true;
+        java.io.File dir = flexLocalDataDir;
+        if (dir == null || !flexDiskChecked.add(storeId)) return false;
         java.io.File file = new java.io.File(dir, storeId + ".json");
         if (!file.isFile()) return false;
         long len = file.length();
@@ -908,8 +937,6 @@ public final class TransitionDiagnostics extends XposedModule {
 
     private void refreshPolicyPrerequisites(PolicySession session) {
         var placement = session.placement();
-        int mask = tahoeDuration == null ? -1
-                : tahoeDuration.pairDurationComplexities(placement.leadItem(), placement.followItem());
         // 25G83 loadTransitionData: non-double-subscription -> .fallback;
         // spatialized + missing edit list -> .crossFadeWithEffects (Smart).
         // Android 7.0.3 exposes subscription state only; stereo is non-spatial.
@@ -917,19 +944,52 @@ public final class TransitionDiagnostics extends XposedModule {
         int allowed = assetFacts.allowedMask();
         Boolean leadSmartSupport = smartTransitionsSupport(placement.leadItem());
         Boolean followSmartSupport = smartTransitionsSupport(placement.followItem());
+        boolean leadSpatial = isSpatialHolder(placement.control(), placement.leadHolder());
+        boolean followSpatial = isSpatialHolder(placement.control(), placement.followHolder());
+        TahoeSpatialTiming.SpatialOffsets leadSpatialOff = spatialOffsetsFor(placement.leadItem());
+        TahoeSpatialTiming.SpatialOffsets followSpatialOff = spatialOffsetsFor(placement.followItem());
+        if (leadSpatial && leadSpatialOff == null) ensureSpatialMetaForItem(placement.leadItem());
+        if (followSpatial && followSpatialOff == null) ensureSpatialMetaForItem(placement.followItem());
+        int mask = -1;
+        if (tahoeDuration != null) {
+            String leadStoreId = null, followStoreId = null;
+            try { leadStoreId = reflectString(placement.leadItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+            try { followStoreId = reflectString(placement.followItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+            Long leadCatalogMs = catalogDuration(id(placement.leadItem()), leadStoreId);
+            Long followCatalogMs = catalogDuration(id(placement.followItem()), followStoreId);
+            mask = tahoeDuration.pairDurationComplexities(
+                    placement.leadItem(), placement.followItem(),
+                    leadCatalogMs, followCatalogMs,
+                    leadSpatial, leadSpatialOff,
+                    followSpatial, followSpatialOff);
+        }
+        boolean leadSpatialEnforced = leadSpatial && (leadSpatialOff != null || isSpatialMetaFetched(placement.leadItem()));
+        boolean followSpatialEnforced = followSpatial && (followSpatialOff != null || isSpatialMetaFetched(placement.followItem()));
+        int spatialMask = TahoeSpatialTiming.pairAllowedMask(
+                leadSpatialEnforced, leadSpatialOff, followSpatialEnforced, followSpatialOff);
+        if (leadSpatial || followSpatial) {
+            emit("tahoe-spatial-gate leadItem=" + id(placement.leadItem())
+                    + " followItem=" + id(placement.followItem())
+                    + " leadSpatial=" + leadSpatial + " followSpatial=" + followSpatial
+                    + " leadOffsets=" + (leadSpatialOff != null)
+                    + " followOffsets=" + (followSpatialOff != null)
+                    + " enforced=" + leadSpatialEnforced + "/" + followSpatialEnforced
+                    + " spatialMask=" + spatialMask);
+        }
         int effectiveMask = TahoeAssetComplexity.applySmartTransitionsGate(
-                mask < 0 ? allowed : mask & allowed, leadSmartSupport, followSmartSupport);
+                (mask < 0 ? allowed : mask & allowed) & spatialMask, leadSmartSupport, followSmartSupport);
         if (TahoeAssetComplexity.smartTransitionsBlocked(leadSmartSupport, followSmartSupport)) {
             emit("tahoe-smart-transitions-gate blocked=true leadItem=" + id(placement.leadItem())
                     + " followItem=" + id(placement.followItem())
                     + " leadSupported=" + leadSmartSupport
                     + " followSupported=" + followSmartSupport);
         }
+        boolean core27 = settings != null && settings.isCore27();
         for (var algorithm : TahoeTransitionStrategy.OUTER_ORDER) {
             // Explicit full-complexity module request; genre and Beat-specific
             // qualification remain unresolved. Candidate cuts never supply currentTime.
             Boolean remaining = TahoePolicyQualification.conjunction(session.analysis(algorithm),
-                    session.request.validAfterRequest(), session.genre(algorithm));
+                    session.request.validAfterRequest(), session.genre(algorithm, core27));
             var admission = TahoePolicyQualification.evaluate(algorithm,
                     session.request.placementTag(), session.request.maximumComplexity(), effectiveMask, remaining);
             if (algorithm == TahoePolicySelector.Algorithm.BEAT_MATCHED)
@@ -983,20 +1043,284 @@ public final class TransitionDiagnostics extends XposedModule {
         }
     }
 
+    private static Object audioSinkOf(Object renderer) throws IllegalAccessException {
+        if (renderer == null) return null;
+        java.lang.reflect.Field f1 = RENDERER_AUDIO_SINK_FIELD;
+        if (f1 != null && f1.getDeclaringClass().isInstance(renderer)) return f1.get(renderer);
+        java.lang.reflect.Field f2 = MEDIA_CODEC_AUDIO_SINK_FIELD;
+        if (f2 != null && f2.getDeclaringClass().isInstance(renderer)) return f2.get(renderer);
+        return null;
+    }
+
+    private boolean isSpatialMetaFetched(Object item) {
+        if (item == null) return true;
+        try {
+            String storeId = reflectString(item, "getSubscriptionStoreId");
+            return storeId == null || storeId.isEmpty() || spatialMetaFetched.contains(storeId);
+        } catch (ReflectiveOperationException ignored) {
+            return true;
+        }
+    }
+
+    private TahoeSpatialTiming.SpatialOffsets spatialOffsetsFor(Object item) {
+        if (item == null) return null;
+        String storeId;
+        try {
+            storeId = reflectString(item, "getSubscriptionStoreId");
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+        if (storeId == null || storeId.isEmpty()) return null;
+        TahoeSpatialTiming.SpatialOffsets offsets = spatialOffsetsBySong.get(storeId);
+        if (offsets == null) {
+            loadMetaLocalDataIfPresent(storeId);
+            offsets = spatialOffsetsBySong.get(storeId);
+        }
+        return offsets;
+    }
+
+    private final WeakHashMap<Object, Boolean> spatialReevaluated = new WeakHashMap<>();
+    private volatile java.lang.reflect.Field cachedTrackSelectorResultField;
+    private volatile java.lang.reflect.Field cachedSelectionsField;
+    private volatile Method cachedSelectionsGetAll;
+    private volatile Method cachedSelectedFormat;
+    private volatile java.lang.reflect.Field cachedFormatMimeField;
+    private volatile java.lang.reflect.Field cachedFormatCodecsField;
+    private volatile java.lang.reflect.Field cachedFormatChannelsField;
+
+    private Boolean holderTrackSelectorSpatialState(Object holder) {
+        if (holder == null) return null;
+        try {
+            var tsrField = cachedTrackSelectorResultField;
+            if (tsrField == null) {
+                tsrField = holder.getClass().getDeclaredField("trackSelectorResult");
+                tsrField.setAccessible(true);
+                cachedTrackSelectorResultField = tsrField;
+            }
+            Object tsr = tsrField.get(holder);
+            if (tsr == null) return null;
+            var selField = cachedSelectionsField;
+            if (selField == null) {
+                selField = tsr.getClass().getDeclaredField("selections");
+                selField.setAccessible(true);
+                cachedSelectionsField = selField;
+            }
+            Object selArr = selField.get(tsr);
+            if (selArr == null) return null;
+            var getAll = cachedSelectionsGetAll;
+            if (getAll == null) {
+                getAll = selArr.getClass().getMethod("getAll");
+                cachedSelectionsGetAll = getAll;
+            }
+            Object[] selections = (Object[]) getAll.invoke(selArr);
+            if (selections == null) return null;
+            boolean sawStereo = false;
+            for (Object sel : selections) {
+                if (sel == null) continue;
+                var getFmt = cachedSelectedFormat;
+                if (getFmt == null || !getFmt.getDeclaringClass().isInstance(sel)) {
+                    getFmt = sel.getClass().getMethod("getSelectedFormat");
+                    cachedSelectedFormat = getFmt;
+                }
+                Object fmt = getFmt.invoke(sel);
+                if (fmt == null) continue;
+                var mimeF = cachedFormatMimeField;
+                var codecsF = cachedFormatCodecsField;
+                var chF = cachedFormatChannelsField;
+                if (mimeF == null || codecsF == null || chF == null) {
+                    Class<?> fc = fmt.getClass();
+                    mimeF = fc.getField("sampleMimeType");
+                    codecsF = fc.getField("codecs");
+                    chF = fc.getField("channelCount");
+                    cachedFormatMimeField = mimeF;
+                    cachedFormatCodecsField = codecsF;
+                    cachedFormatChannelsField = chF;
+                }
+                String mime = (String) mimeF.get(fmt);
+                String codecs = (String) codecsF.get(fmt);
+                int ch = chF.getInt(fmt);
+                Boolean spatial = TahoeSpatialTiming.isSpatialAudioFormat(mime, codecs, ch);
+                if (Boolean.TRUE.equals(spatial)) return Boolean.TRUE;
+                if (Boolean.FALSE.equals(spatial)) sawStereo = true;
+            }
+            return sawStereo ? Boolean.FALSE : null;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    /** Returns {@code null} when holder is not yet prepared ({@code rendererIndex < 0}
+     *  and no track selection yet), {@code true} when spatial/multichannel,
+     *  {@code false} when stereo. */
+    private Boolean holderSpatialState(Object control, Object holder) {
+        if (control == null || holder == null) return null;
+        Boolean trackState = holderTrackSelectorSpatialState(holder);
+        if (trackState != null) return trackState;
+        java.lang.reflect.Field rField = cachedRenderersField;
+        Method rIdx = cachedRendererIndex;
+        try {
+            if (rField != null && rIdx != null) {
+                Object[] renderers = (Object[]) rField.get(control);
+                int idx = (Integer) rIdx.invoke(holder);
+                if (renderers != null && idx >= 0 && idx < renderers.length) {
+                    Object renderer = renderers[idx];
+                    if (renderer != null) {
+                        Object sink = audioSinkOf(renderer);
+                        Integer ch = sink == null ? null : SINK_CHANNELS.get(sink);
+                        if (ch != null) return ch > 2;
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        return null;
+    }
+
+    private boolean isSpatialHolder(Object control, Object holder) {
+        return Boolean.TRUE.equals(holderSpatialState(control, holder));
+    }
+
+    /** Re-evaluates spatial prerequisites & plan alignment once {@code followHolder}
+     *  finishes preparing its track selection / audio renderer (before arming). */
+    private void reevaluateSpatialOnPrepared(Object control, Object incoming) {
+        if (control == null || incoming == null) return;
+        synchronized (spatialReevaluated) {
+            if (spatialReevaluated.containsKey(incoming)) return;
+        }
+        boolean armed;
+        synchronized (armedTransitions) {
+            armed = armedTransitions.get(control) == incoming;
+        }
+        if (armed) return;
+        PlacementRequest latest;
+        synchronized (latestPlacements) {
+            latest = latestPlacements.get(control);
+        }
+        if (latest == null || latest.followHolder() != incoming) return;
+        Boolean followState = holderSpatialState(control, incoming);
+        if (followState == null) return;
+        boolean leadSpatial = isSpatialHolder(control, latest.leadHolder());
+        if (!leadSpatial && !Boolean.TRUE.equals(followState)) {
+            return;
+        }
+        synchronized (spatialReevaluated) {
+            if (spatialReevaluated.put(incoming, Boolean.TRUE) != null) return;
+        }
+        synchronized (latestPlacements) {
+            if (activePlanPlacement == latest
+                    || (activePlanPlacement != null && activePlanPlacement.control() == control)) {
+                activePlanPlacement = null;
+                activePlanAlgorithm = null;
+                frozenPlan = null;
+                beatMatchedPlan = null;
+                sampledBeatMatchedPlan = null;
+                policyBeatPublication = null;
+                policyEmptyPublication = null;
+            }
+            allStylePublications.put(control, new TahoePolicyPublication<>(latest));
+        }
+        clearNativeWindowInHost(control);
+        synchronized (smartRequests) {
+            var prior = smartRequests.get(control);
+            if (prior != null && prior.candidate() != null) {
+                smartRequests.put(control, prior.withoutCandidate());
+            }
+        }
+        disarmPreArmedOutgoingLane(control, latest.leadHolder());
+        emit("tahoe-spatial-reevaluate request=" + latest.sequence()
+                + " leadSpatial=" + leadSpatial
+                + " followSpatial=" + followState);
+        reconsiderPolicyLateInput(latest);
+    }
+
+    private TahoeSpatialTiming.MappedRegions resolveSpatialMapping(
+            PlacementRequest placement, TahoePolicySelector.Algorithm algorithm,
+            double outStart, double outEnd, double inStart, double inEnd) {
+        if (placement == null || algorithm == TahoePolicySelector.Algorithm.FALLBACK) return null;
+        boolean leadSpatial = isSpatialHolder(placement.control(), placement.leadHolder());
+        boolean followSpatial = isSpatialHolder(placement.control(), placement.followHolder());
+        if (!leadSpatial && !followSpatial) return null;
+        var leadOff = spatialOffsetsFor(placement.leadItem());
+        var followOff = spatialOffsetsFor(placement.followItem());
+        double leadDur = resolveSpatialSongDurationSec(placement.leadItem(), placement.assetDurationUs(), leadSpatial, leadOff);
+        double followDur = resolveSpatialSongDurationSec(placement.followItem(), placement.incomingAssetDurationUs(), followSpatial, followOff);
+        boolean allowTruncation = algorithm != TahoePolicySelector.Algorithm.BEAT_MATCHED;
+        return TahoeSpatialTiming.mapAndValidate(
+                outStart, outEnd, inStart, inEnd,
+                leadSpatial, leadOff, leadDur,
+                followSpatial, followOff, followDur,
+                allowTruncation);
+    }
+
+    private TahoeTransitionPlan applySpatialAlignmentIfNeeded(
+            PlacementRequest placement, TahoePolicySelector.Algorithm algorithm, TahoeTransitionPlan plan) {
+        return applySpatialAlignmentIfNeeded(placement, algorithm, plan, null);
+    }
+
+    private TahoeTransitionPlan applySpatialAlignmentIfNeeded(
+            PlacementRequest placement, TahoePolicySelector.Algorithm algorithm, TahoeTransitionPlan plan,
+            TahoeSpatialTiming.MappedRegions[] outMapped) {
+        if (plan == null || placement == null || algorithm == TahoePolicySelector.Algorithm.FALLBACK) {
+            return plan;
+        }
+        boolean leadSpatial = isSpatialHolder(placement.control(), placement.leadHolder());
+        boolean followSpatial = isSpatialHolder(placement.control(), placement.followHolder());
+        if (!leadSpatial && !followSpatial) return plan;
+        var mapped = resolveSpatialMapping(placement, algorithm,
+                plan.regions().outgoingStart(), plan.regions().outgoingEnd(),
+                plan.regions().incomingStart(), plan.regions().incomingEnd());
+        if (mapped == null) {
+            emit("tahoe-spatial-region-rejected request=" + placement.sequence()
+                    + " algorithm=" + algorithm + " style=" + plan.style()
+                    + " leadSpatial=" + leadSpatial + " followSpatial=" + followSpatial);
+            return null;
+        }
+        if (outMapped != null && outMapped.length > 0) {
+            outMapped[0] = mapped;
+        }
+        TahoeTransitionPlan aligned = plan.withSpatialAlignment(mapped);
+        emit("tahoe-spatial-aligned request=" + placement.sequence()
+                + " algorithm=" + algorithm + " style=" + plan.style()
+                + " leadSpatial=" + leadSpatial + " followSpatial=" + followSpatial
+                + " out=" + fmt(mapped.outgoingStart()) + "-" + fmt(mapped.outgoingEnd())
+                + " in=" + fmt(mapped.incomingStart()) + "-" + fmt(mapped.incomingEnd())
+                + " trunc=" + fmt(mapped.leadingTruncation()) + "/" + fmt(mapped.trailingTruncation()));
+        return aligned;
+    }
+
+    private double resolveSpatialSongDurationSec(Object item, Long placementDurUs,
+                                                 boolean spatial, TahoeSpatialTiming.SpatialOffsets offsets) {
+        Long observedUs = tahoeDuration == null ? null : tahoeDuration.observedAssetDurationUs(item);
+        if (observedUs != null && observedUs > 0L) {
+            return observedUs / 1_000_000.0;
+        }
+        if (placementDurUs != null && placementDurUs > 0L) {
+            double stereoSec = placementDurUs / 1_000_000.0;
+            return (spatial && offsets != null) ? offsets.expectedSpatialDuration(stereoSec) : stereoSec;
+        }
+        return Double.POSITIVE_INFINITY;
+    }
+
     private TahoeTransitionPlan buildPlan(PlacementRequest placement,
                                           TahoePolicySelector.Algorithm algorithm,
                                           TahoePolicySelector.Candidate<PolicyPayload> candidate) {
+        return buildPlan(placement, algorithm, candidate, null);
+    }
+
+    private TahoeTransitionPlan buildPlan(PlacementRequest placement,
+                                          TahoePolicySelector.Algorithm algorithm,
+                                          TahoePolicySelector.Candidate<PolicyPayload> candidate,
+                                          TahoeSpatialTiming.MappedRegions[] outMapped) {
         try {
+            TahoeTransitionPlan built = null;
             if (candidate.payload() instanceof BeatPolicyPayload beat) {
                 var plan = beat.plan();
                 var ends = beat.dspRecipe27() == null
                         ? planEndStates(placement, plan.outgoing().songStart(), plan.outgoing().songEnd(),
                                 plan.incoming().songStart(), plan.incoming().songEnd())
                         : null;
-                return TahoeTransitionPlan.beat(plan,
+                built = TahoeTransitionPlan.beat(plan,
                         ends == null ? null : ends[0], ends == null ? null : ends[1], beat.dspRecipe27());
-            }
-            if (candidate.payload() instanceof SmartPolicyPayload smart) {
+            } else if (candidate.payload() instanceof SmartPolicyPayload smart) {
                 List<TahoeDuration.SmartAutomation> automations;
                 try {
                     automations = TahoeDuration.smartAutomations(candidate.styleId(), smart.regions());
@@ -1006,34 +1330,34 @@ public final class TransitionDiagnostics extends XposedModule {
                 var ends = planEndStates(placement, smart.regions().outgoingStart(),
                         smart.regions().outgoingEnd(), smart.regions().incomingStart(),
                         smart.regions().incomingEnd());
-                return TahoeTransitionPlan.smart(smart.lead(), smart.follow(), candidate.styleId(),
+                built = TahoeTransitionPlan.smart(smart.lead(), smart.follow(), candidate.styleId(),
                         smart.regions(), automations,
                         ends == null ? null : ends[0], ends == null ? null : ends[1]);
-            }
-            if (candidate.payload() instanceof DeadAirPolicyPayload deadAir) {
+            } else if (candidate.payload() instanceof DeadAirPolicyPayload deadAir) {
                 var regions = deadAir.regions();
                 var ends = planEndStates(placement, regions.leadStart(), regions.leadEnd(),
                         regions.followStart(), regions.followEnd());
                 var deadAirPlan = TahoeTransitionPlans.deadAir(
                         deadAir.lead(), deadAir.follow(), regions);
                 if (deadAirPlan != null) {
-                    return TahoeTransitionPlan.deadAir(deadAirPlan,
+                    built = TahoeTransitionPlan.deadAir(deadAirPlan,
+                            ends == null ? null : ends[0], ends == null ? null : ends[1]);
+                } else {
+                    built = TahoeTransitionPlan.regionsOnly(algorithm, candidate.styleId(),
+                            deadAir.lead(), deadAir.follow(), regions.leadStart(), regions.leadEnd(),
+                            regions.followStart(), regions.followEnd(),
                             ends == null ? null : ends[0], ends == null ? null : ends[1]);
                 }
-                return TahoeTransitionPlan.regionsOnly(algorithm, candidate.styleId(),
-                        deadAir.lead(), deadAir.follow(), regions.leadStart(), regions.leadEnd(),
-                        regions.followStart(), regions.followEnd(),
-                        ends == null ? null : ends[0], ends == null ? null : ends[1]);
-            }
-            if (candidate.payload() instanceof FallbackPolicyPayload fallback) {
+            } else if (candidate.payload() instanceof FallbackPolicyPayload fallback) {
                 var regions = fallback.regions();
                 var ends = planEndStates(placement, regions.leadStart(), regions.leadEnd(),
                         regions.followStart(), regions.followEnd());
-                return TahoeTransitionPlan.regionsOnly(algorithm, candidate.styleId(),
+                built = TahoeTransitionPlan.regionsOnly(algorithm, candidate.styleId(),
                         fallback.lead(), fallback.follow(), regions.leadStart(), regions.leadEnd(),
                         regions.followStart(), regions.followEnd(),
                         ends == null ? null : ends[0], ends == null ? null : ends[1]);
             }
+            return applySpatialAlignmentIfNeeded(placement, algorithm, built, outMapped);
         } catch (RuntimeException | LinkageError failure) {
             emit("tahoe-plan-build-failed request=" + (placement == null ? -1 : placement.sequence())
                     + " reason=" + failure.getClass().getSimpleName());
@@ -1158,10 +1482,9 @@ public final class TransitionDiagnostics extends XposedModule {
             Object renderer = renderers[idx];
             TahoeAudioProcessor proc = TahoeAudioProcessor.forOwner(renderer);
             if (proc != null && proc.inputRate() > 0) return proc.inputRate();
-            java.lang.reflect.Field sinkF = cachedAudioSinkField;
             java.lang.reflect.Field trkF = cachedTrackField;
-            if (sinkF != null && trkF != null) {
-                Object sink = sinkF.get(renderer);
+            if (trkF != null) {
+                Object sink = audioSinkOf(renderer);
                 AudioTrack track = sink == null ? null : (AudioTrack) trkF.get(sink);
                 if (track != null && track.getSampleRate() > 0) return track.getSampleRate();
             }
@@ -1187,6 +1510,18 @@ public final class TransitionDiagnostics extends XposedModule {
         } catch (ReflectiveOperationException | RuntimeException failure) {
             return false;
         }
+    }
+
+    private void clearNativeWindowInHost(Object control) {
+        if (control == null) return;
+        synchronized (NATIVE_WINDOWS) { NATIVE_WINDOWS.remove(control); }
+        try {
+            synchronized (control) {
+                if (NATIVE_TRANSITION_DATA_AVAILABLE != null) {
+                    NATIVE_TRANSITION_DATA_AVAILABLE.setBoolean(control, false);
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1270,8 +1605,7 @@ public final class TransitionDiagnostics extends XposedModule {
             java.util.Set<Object> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
             for (Object audioRenderer : array) {
                 if (audioRenderer == null || !seen.add(audioRenderer)) continue;
-                if (!RENDERER_AUDIO_SINK_FIELD.getDeclaringClass().isInstance(audioRenderer)) continue;
-                Object sinkObject = RENDERER_AUDIO_SINK_FIELD.get(audioRenderer);
+                Object sinkObject = audioSinkOf(audioRenderer);
                 if (sinkObject == null) continue;
                 AudioTrack track = (AudioTrack) SINK_AUDIO_TRACK_FIELD.get(sinkObject);
                 if (track != null) underruns += track.getUnderrunCount();
@@ -1445,8 +1779,12 @@ public final class TransitionDiagnostics extends XposedModule {
             return false;
         }
         if (frozen.style() != target.style() || frozen.lead() != target.lead()
-                || frozen.follow() != target.follow()
-                || Math.abs(frozen.regions().outgoingStart() * 1_000_000 - target.leadStartUs()) > 2000
+                || frozen.follow() != target.follow()) {
+            emit("tahoe-execution-blocked reason=plan-mismatch frozenStyle=" + frozen.style()
+                    + " runtimeStyle=" + target.style());
+            return false;
+        }
+        if (Math.abs(frozen.regions().outgoingStart() * 1_000_000 - target.leadStartUs()) > 2000
                 || Math.abs(frozen.regions().incomingStart() * 1_000_000 - target.followStartUs()) > 2000
                 || Math.abs(frozen.regions().incomingEnd() * 1_000_000 - target.followEndUs()) > 2000) {
             emit("tahoe-execution-blocked reason=plan-mismatch frozenStyle=" + frozen.style()
@@ -1546,7 +1884,7 @@ public final class TransitionDiagnostics extends XposedModule {
                                      boolean crossFadeInProgress) {
         if (decision.state() == TahoePolicyPublication.State.EMPTY) {
             if (!sameFrozenPair(placement)) {
-                synchronized (NATIVE_WINDOWS) { NATIVE_WINDOWS.remove(placement.control()); }
+                clearNativeWindowInHost(placement.control());
                 beatMatchedPlan = null;
                 sampledBeatMatchedPlan = null;
             }
@@ -1569,8 +1907,23 @@ public final class TransitionDiagnostics extends XposedModule {
                     + " reason=pair-frozen mode=diagnostic-only");
             return;
         }
+        var mappedOut = new TahoeSpatialTiming.MappedRegions[1];
         if (decision.state() == TahoePolicyPublication.State.PUBLISH && decision.candidate() != null) {
-            var plan = buildPlan(placement, decision.algorithm(), decision.candidate());
+            var plan = buildPlan(placement, decision.algorithm(), decision.candidate(), mappedOut);
+            if (plan == null) {
+                var session = allStylePolicies.get(placement.control());
+                if (session != null && session.placement() == placement) {
+                    session.ledger().admit(placement, decision.algorithm(),
+                            TahoePolicySelector.Admission.INELIGIBLE);
+                    var nextSnapshot = policySnapshot(session);
+                    var nextPub = allStylePublications.get(placement.control());
+                    var nextDecision = evaluateDecision(session, nextPub, placement, nextSnapshot);
+                    if (nextDecision != null && nextDecision.algorithm() != decision.algorithm()) {
+                        applyPolicyDecision(nextDecision, placement, crossFadeInProgress);
+                    }
+                }
+                return;
+            }
             if (!freezePlan(placement, decision.algorithm(), decision.candidate().styleId(), plan)) return;
             claimPlacementExecution(placement, decision.algorithm());
         } else if (decision.state() == TahoePolicyPublication.State.PUBLISH) {
@@ -1580,13 +1933,15 @@ public final class TransitionDiagnostics extends XposedModule {
                 && decision.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && decision.candidate() != null
                 && decision.candidate().payload() instanceof BeatPolicyPayload beat) {
-            beatMatchedPlan = beat.plan();
+            var mapped = mappedOut[0];
+            TahoeBeatMatchedPlan alignedBeat = mapped == null ? beat.plan() : beat.plan().withSpatialAlignment(mapped);
+            beatMatchedPlan = alignedBeat;
             policyBeatPublication = placement;
             emit("tahoe-policy-executor request=" + placement.sequence()
-                    + " algorithm=BEAT_MATCHED style=" + beat.plan().style()
+                    + " algorithm=BEAT_MATCHED style=" + alignedBeat.style()
                     + " executor=shared-beat-plan");
-            emit("tahoe-beat-clock " + TahoeBeatClock.describe(beat.plan()));
-            emitBeatTimelines(placement, beat.plan());
+            emit("tahoe-beat-clock " + TahoeBeatClock.describe(alignedBeat));
+            emitBeatTimelines(placement, alignedBeat);
         }
         if (decision.state() == TahoePolicyPublication.State.PUBLISH
                 && decision.algorithm() == TahoePolicySelector.Algorithm.SMART
@@ -1595,11 +1950,18 @@ public final class TransitionDiagnostics extends XposedModule {
             // so the legacy Smart executor consumes the same style/regions.
             boolean bound = false;
             if (decision.candidate().payload() instanceof SmartPolicyPayload smart) {
+                var frozen = frozenPlan;
+                var alignedRegions = (frozen != null && frozen.algorithm() == TahoePolicySelector.Algorithm.SMART
+                        && frozen.lead() == smart.lead() && frozen.follow() == smart.follow())
+                        ? new TahoeSmartCrossFade.StylingRegions(
+                                frozen.regions().outgoingStart(), frozen.regions().outgoingEnd(),
+                                frozen.regions().incomingStart(), frozen.regions().incomingEnd())
+                        : smart.regions();
                 synchronized (smartRequests) {
                     var prior = smartRequests.get(placement.control());
                     if (prior != null && prior.lead() == smart.lead()
                             && prior.follow() == smart.follow()) {
-                        var next = prior.withCandidate(decision.candidate().styleId(), smart.regions());
+                        var next = prior.withCandidate(decision.candidate().styleId(), alignedRegions);
                         if (next.candidate() != null) {
                             smartRequests.put(placement.control(), next);
                             bound = true;
@@ -1629,7 +1991,8 @@ public final class TransitionDiagnostics extends XposedModule {
             var plan = TahoeTransitionPlans.deadAir(
                     deadAir.lead(), deadAir.follow(), deadAir.regions());
             if (plan != null) {
-                beatMatchedPlan = plan;
+                var mapped = mappedOut[0];
+                beatMatchedPlan = mapped == null ? plan : plan.withSpatialAlignment(mapped);
                 policyBeatPublication = placement;
                 emit("tahoe-policy-executor request=" + placement.sequence()
                         + " algorithm=DEAD_AIR style=0 executor=native-window-dead-air"
@@ -1641,6 +2004,27 @@ public final class TransitionDiagnostics extends XposedModule {
         }
     }
 
+    private TahoePolicyLedger.Snapshot<PolicyPayload> policySnapshot(PolicySession session) {
+        if (settings != null && settings.isCore27()) {
+            var p = session.placement();
+            double outSec = 0.0;
+            double inSec = 0.0;
+            if (p != null) {
+                String leadStoreId = null, followStoreId = null;
+                try { leadStoreId = reflectString(p.leadItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+                try { followStoreId = reflectString(p.followItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+                Long leadCatMs = catalogDuration(id(p.leadItem()), leadStoreId);
+                Long followCatMs = catalogDuration(id(p.followItem()), followStoreId);
+                outSec = (leadCatMs != null && leadCatMs > 0L) ? (leadCatMs / 1000.0)
+                        : (p.assetDurationUs() != null ? p.assetDurationUs() / 1_000_000.0 : 0.0);
+                inSec = (followCatMs != null && followCatMs > 0L) ? (followCatMs / 1000.0)
+                        : (p.incomingAssetDurationUs() != null ? p.incomingAssetDurationUs() / 1_000_000.0 : 0.0);
+            }
+            return session.ledger().snapshotCore27(TahoePlanner27.pairSelectorSeed(outSec, inSec));
+        }
+        return session.ledger().snapshot();
+    }
+
     private void reconsiderPolicyLateInput(PlacementRequest placement) {
         if (!FallbackPlaybackFixture.ALL_STYLES || placement == null) return;
         boolean crossFadeInProgress = queryCrossFadeInProgress(placement);
@@ -1648,7 +2032,8 @@ public final class TransitionDiagnostics extends XposedModule {
             var session = allStylePolicies.get(placement.control());
             if (!isCurrentPlacement(placement) || session == null || session.placement() != placement) return;
             refreshPolicyPrerequisites(session);
-            var snapshot = session.ledger().snapshot();
+            boolean core27 = settings != null && settings.isCore27();
+            var snapshot = policySnapshot(session);
             var publication = allStylePublications.get(placement.control());
             var decision = evaluateDecision(session, publication, placement, snapshot);
             applyPolicyDecision(decision, placement, crossFadeInProgress);
@@ -1666,7 +2051,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     + " afterRequestValid=" + session.request.validAfterRequest()
                     + " analysisPrerequisites=" + session.analysis(algorithm)
                     + " beatPreference=" + session.beatSpecific()
-                    + " genre=" + session.genre(algorithm)
+                    + " genre=" + session.genre(algorithm, core27)
                     + " genreStatus=" + session.leadGenreStatus + "/" + session.followGenreStatus
                     + " otherQualification=unresolved publication=diagnostic");
         }
@@ -1709,7 +2094,8 @@ public final class TransitionDiagnostics extends XposedModule {
             // Beat was filtered per prepared pair before ranking; filtering only
             // its winning plan here would incorrectly discard valid runners-up.
             session.ledger().candidates(placement, algorithm, complete, candidates);
-            var snapshot = session.ledger().snapshot();
+            boolean core27 = settings != null && settings.isCore27();
+            var snapshot = policySnapshot(session);
             var publication = allStylePublications.get(placement.control());
             var decision = evaluateDecision(session, publication, placement, snapshot);
             emit("tahoe-policy-publication request=" + placement.sequence() + " revision=" + decision.revision()
@@ -1728,7 +2114,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     + " afterRequestValid=" + session.request.validAfterRequest()
                     + " analysisPrerequisites=" + session.analysis(algorithm)
                     + " beatPreference=" + session.beatSpecific()
-                    + " genre=" + session.genre(algorithm)
+                    + " genre=" + session.genre(algorithm, core27)
                     + " genreStatus=" + session.leadGenreStatus + "/" + session.followGenreStatus
                     + " otherQualification=unresolved publication=diagnostic");
         }
@@ -1848,7 +2234,14 @@ public final class TransitionDiagnostics extends XposedModule {
     private Application application;
     private volatile ModuleSettings.Snapshot settings;
     private volatile boolean nativeCrossFadeEnabled = true;
+    private volatile boolean hiResLosslessEnabled = false;
+    private volatile boolean dolbyAtmosEnabled = false;
     private volatile long lastSmartTailGateLogNs = 0L;
+
+    private boolean isAutoMixEffectivelyEnabled(ModuleSettings.Snapshot snap) {
+        if (hiResLosslessEnabled) return false;
+        return snap == null || snap.autoMix();
+    }
 
     private static int querySystemMixRate(android.content.Context context) {
         if (context != null) {
@@ -1873,10 +2266,11 @@ public final class TransitionDiagnostics extends XposedModule {
         if (snap == null) return;
         exclusiveOutput.attach(context);
         exclusiveOutput.setPolicy(snap.exclusive(), snap.outputBits(), snap.exclusiveVolMode());
-        boolean hqLockedByTransition = snap.exclusive() && (snap.autoMix() || nativeCrossFadeEnabled);
+        boolean effectiveAutoMix = isAutoMixEffectivelyEnabled(snap);
+        boolean hqLockedByTransition = snap.exclusive() && (effectiveAutoMix || nativeCrossFadeEnabled);
         boolean effectiveHq = snap.hqResample() || hqLockedByTransition;
         int sysRate = querySystemMixRate(context);
-        int targetRate = snap.resolveHqTargetRate(sysRate);
+        int targetRate = snap.resolveHqTargetRate(sysRate, effectiveAutoMix);
         int engine = TahoeResampler.parseEngine(snap.resampleEngine());
         TahoeAudioProcessor.setHqResamplePolicy(effectiveHq, engine, targetRate, snap.outputBits());
         emit("tahoe-hq-policy enabled=" + effectiveHq
@@ -1886,7 +2280,8 @@ public final class TransitionDiagnostics extends XposedModule {
                 + " systemMixRate=" + sysRate
                 + " bits=" + snap.outputBits()
                 + " exclusive=" + snap.exclusive()
-                + " nativeCrossFade=" + nativeCrossFadeEnabled);
+                + " nativeCrossFade=" + nativeCrossFadeEnabled
+                + " hiResLossless=" + hiResLosslessEnabled);
     }
 
     private static final class SinkStats {
@@ -2053,6 +2448,32 @@ public final class TransitionDiagnostics extends XposedModule {
                         probeAmPlusPlusCompat(app, loader, matchedSymbols);
                         installLocalClockBridge(loader, matchedSymbols);
                         HostSettingsEntry.install(this, loader, matchedSymbols.build(), TransitionDiagnostics::emit);
+                        TahoeHiResGate.install(this, loader, enabled -> {
+                            boolean next = Boolean.TRUE.equals(enabled);
+                            if (hiResLosslessEnabled != next) {
+                                hiResLosslessEnabled = next;
+                                ModuleSettings.Snapshot snap = this.settings;
+                                if (snap != null) {
+                                    applyHqResamplePolicy(app, snap);
+                                    broadcastRuntimeStatus(app, null);
+                                }
+                            }
+                        }, atmosEnabled -> {
+                            boolean next = Boolean.TRUE.equals(atmosEnabled);
+                            if (dolbyAtmosEnabled != next) {
+                                dolbyAtmosEnabled = next;
+                                ModuleSettings.Snapshot snap = this.settings;
+                                if (snap != null) {
+                                    if (next && snap.exclusive()) {
+                                        ModuleSettings.Snapshot disabled = snap.withExclusive(false);
+                                        this.settings = disabled;
+                                        ModuleSettings.writeLocalMirror(app, disabled);
+                                        applyHqResamplePolicy(app, disabled);
+                                    }
+                                    broadcastRuntimeStatus(app, null);
+                                }
+                            }
+                        }, TransitionDiagnostics::emit);
                         exclusiveOutput.setVolumeChangeListener(() -> broadcastRuntimeStatus(app));
                         String settingsSource = null;
                         ModuleSettings.Snapshot remoteSnap = null;
@@ -2290,7 +2711,7 @@ public final class TransitionDiagnostics extends XposedModule {
 
         for (Method method : player.getDeclaredMethods()) {
             if (!List.of("seekToInternal", "prepareInternal", "resetInternal",
-                         "stopInternal", "setShuffleModeEnabledInternal", "setPlayWhenReadyInternal",
+                         "stopInternal", "setShuffleModeEnabledInternal",
                          "releaseInternal", "reselectTracksInternal", "invalidateMediaPeriodQueueInternal",
                          "resetRendererPosition", "setPlaybackParametersInternal", "setRepeatModeInternal")
                          .contains(method.getName())) continue;
@@ -2489,15 +2910,18 @@ public final class TransitionDiagnostics extends XposedModule {
                         pairEvent("prepare", rendererIndex, transitionMode, null, false, false)),
                 new Probe(exact(fade, "maybeStartCrossFading", boolean.class, period, period, long.class),
                         chain -> {
-                            var target = beatMatchedPlan;
+                            Object control = chain.getThisObject();
                             Object outgoing = chain.getArg(0);
                             Object incoming = chain.getArg(1);
-                            injectNativeWindow(chain.getThisObject(), outgoing, incoming, periodItem);
+                            if (outgoing != null && incoming != null && holderPrepared.getBoolean(incoming)) {
+                                reevaluateSpatialOnPrepared(control, incoming);
+                            }
+                            var target = beatMatchedPlan;
+                            injectNativeWindow(control, outgoing, incoming, periodItem);
                             if (active && target != null && !target.sameTiming(sampledBeatMatchedPlan)
                                     && outgoing != null && incoming != null) {
                                 try {
                                     long leadUs = (Long) leadPosition.invoke(outgoing, chain.getArg(2));
-                                    Object control = chain.getThisObject();
                                     if (leadUs >= target.leadStartUs()
                                             && id(periodItem.invoke(control, outgoing)) == target.lead()
                                             && id(periodItem.invoke(control, incoming)) == target.follow()) {
@@ -2527,7 +2951,6 @@ public final class TransitionDiagnostics extends XposedModule {
                                     emit("tahoe-style8-buffer-error reason=" + failure.getClass().getSimpleName());
                                 }
                             }
-                            Object control = chain.getThisObject();
                             long plannedRendererStartUs = Long.MIN_VALUE;
                             long beatIncomingDeltaUs = 0L;
                             long previousCrossPoint = Long.MIN_VALUE;
@@ -2540,15 +2963,27 @@ public final class TransitionDiagnostics extends XposedModule {
                                     && id(periodItem.invoke(control, incoming)) == target.follow()) {
                                 long rendererUs = (Long) chain.getArg(2);
                                 long leadUs = (Long) leadPosition.invoke(outgoing, rendererUs);
+                                TahoeTransitionPlan alignedBeat = frozenPlan;
+                                boolean useAlignedBeat = alignedBeat != null
+                                        && (alignedBeat.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
+                                            || alignedBeat.algorithm() == TahoePolicySelector.Algorithm.DEAD_AIR)
+                                        && alignedBeat.lead() == target.lead()
+                                        && alignedBeat.follow() == target.follow()
+                                        && alignedBeat.endpoints().leadStartUs() > 0;
+                                long alignedLeadStartUs = useAlignedBeat
+                                        ? alignedBeat.endpoints().leadStartUs() : target.leadStartUs();
+                                long alignedFollowStartUs = useAlignedBeat
+                                        ? alignedBeat.endpoints().followStartUs() : target.followStartUs();
+                                double leadShiftSec = (alignedLeadStartUs - target.leadStartUs()) / 1_000_000.0;
                                 double incomingStart = target.incoming().transitionStart();
                                 long incomingTriggerLeadUs = incomingStart > target.outgoing().transitionStart() + 1e-3
-                                        ? Math.round(target.outgoing().songTimeAtTransitionTime(incomingStart) * 1_000_000)
-                                        : target.leadStartUs();
+                                        ? Math.round((target.outgoing().songTimeAtTransitionTime(incomingStart) + leadShiftSec) * 1_000_000.0)
+                                        : alignedLeadStartUs;
                                 long sinceIncomingStartUs = leadUs - incomingTriggerLeadUs;
                                 if (sinceIncomingStartUs >= 0 && sinceIncomingStartUs < ENTRANCE_WINDOW_US) {
                                     plannedRendererStartUs = rendererUs - sinceIncomingStartUs;
                                     beatIncomingDeltaUs = sinceIncomingStartUs;
-                                    requestedFollowUs = target.followStartUs();
+                                    requestedFollowUs = alignedFollowStartUs;
                                     previousCrossPoint = crossPoint.getLong(control);
                                     crossPoint.setLong(control, incomingTriggerLeadUs);
                                 }
@@ -2564,15 +2999,26 @@ public final class TransitionDiagnostics extends XposedModule {
                                 if (smart != null && id(periodItem.invoke(control, outgoing)) == smart.lead()
                                         && id(periodItem.invoke(control, incoming)) == smart.follow()) {
                                     var regions = smart.regions();
-                                    long startUs = Math.round(regions.outgoingStart() * 1_000_000);
+                                    TahoeTransitionPlan alignedSmart = frozenPlan;
+                                    boolean useAlignedSmart = alignedSmart != null
+                                            && alignedSmart.algorithm() == TahoePolicySelector.Algorithm.SMART
+                                            && alignedSmart.lead() == smart.lead()
+                                            && alignedSmart.follow() == smart.follow();
+                                    double smartOutStart = useAlignedSmart
+                                            ? alignedSmart.regions().outgoingStart() : regions.outgoingStart();
+                                    double smartInStart = useAlignedSmart
+                                            ? alignedSmart.regions().incomingStart() : regions.incomingStart();
+                                    double smartInEnd = useAlignedSmart
+                                            ? alignedSmart.regions().incomingEnd() : regions.incomingEnd();
+                                    long startUs = Math.round(smartOutStart * 1_000_000);
                                     long rendererUs = (Long) chain.getArg(2);
                                     long leadUs = (Long) leadPosition.invoke(outgoing, rendererUs);
                                     long sinceStartUs = leadUs - startUs;
                                     long bufferedUs = (Long) holderBuffered.invoke(incoming);
-                                    long neededUs = Math.round(regions.incomingEnd() * 1_000_000);
+                                    long neededUs = Math.round(smartInEnd * 1_000_000);
                                     if (sinceStartUs >= 0 && sinceStartUs < ENTRANCE_WINDOW_US) {
                                         plannedRendererStartUs = rendererUs - sinceStartUs;
-                                        requestedFollowUs = Math.round(regions.incomingStart() * 1_000_000);
+                                        requestedFollowUs = Math.round(smartInStart * 1_000_000);
                                         previousCrossPoint = crossPoint.getLong(control);
                                         crossPoint.setLong(control, startUs);
                                         smartEntrance = smart;
@@ -2642,13 +3088,15 @@ public final class TransitionDiagnostics extends XposedModule {
                                         && id(periodItem.invoke(chain.getThisObject(), outgoing)) == target.lead()
                                         && id(periodItem.invoke(chain.getThisObject(), incoming)) == target.follow()) {
                                     long originNs = SystemClock.elapsedRealtimeNanos() - beatIncomingDeltaUs * 1000L;
-                                    pendingEntranceSeek = new EntranceSeek(incoming, target.followStartUs(),
+                                    long followSeekUs = requestedFollowUs != Long.MIN_VALUE
+                                            ? requestedFollowUs : target.followStartUs();
+                                    pendingEntranceSeek = new EntranceSeek(incoming, followSeekUs,
                                             plannedRendererStartUs, originNs);
                                     emit("tahoe-entrance-trigger early=true plannedRendererStartUs="
-                                            + plannedRendererStartUs);
-                                    timeline("R", timelineRequest, target.followStartUs() / 1_000_000.0, 2,
+                                            + plannedRendererStartUs + " followStartUs=" + followSeekUs);
+                                    timeline("R", timelineRequest, followSeekUs / 1_000_000.0, 2,
                                             "enter early rendererUs=" + plannedRendererStartUs
-                                                    + " followStartUs=" + target.followStartUs());
+                                                    + " followStartUs=" + followSeekUs);
                                 } else if (target != null) {
                                     emit("tahoe-entrance-fallback reason=planned-trigger-not-applied");
                                 }
@@ -3133,6 +3581,48 @@ public final class TransitionDiagnostics extends XposedModule {
     /** Upgraded once the mirrored analysis HTTP stack is captured: fetches the
      *  flexml payload for a catalog id even when the app serves it from cache. */
     private volatile java.util.function.Function<String, Boolean> flexAnalysisFetch;
+    /** Fetches catalog song metadata with {@code extend=supportsSmartTransitions,spatialOffsets}
+     *  using any captured Apple Music catalog HTTP client/headers. */
+    private volatile java.util.function.Function<String, Boolean> spatialMetaFetch;
+
+    private static String spatialMetaUrlFor(String exampleUrl, String catalogId) {
+        if (exampleUrl == null || catalogId == null || !catalogId.matches("[0-9]{1,20}")) return null;
+        android.net.Uri uri = android.net.Uri.parse(exampleUrl);
+        String path = uri.getEncodedPath();
+        if (!"https".equals(uri.getScheme()) || path == null) return null;
+        int idx = path.indexOf("/v1/catalog/");
+        if (idx < 0) return null;
+        int sfStart = idx + "/v1/catalog/".length();
+        int sfEnd = path.indexOf('/', sfStart);
+        if (sfEnd <= sfStart) return null;
+        String basePath = path.substring(0, sfEnd) + "/songs";
+        var builder = uri.buildUpon().encodedPath(basePath).clearQuery();
+        for (String key : uri.getQueryParameterNames()) {
+            if ("include".equals(key) || "extend".equals(key) || "ids".equals(key)) continue;
+            for (String value : uri.getQueryParameters(key)) builder.appendQueryParameter(key, value);
+        }
+        builder.appendQueryParameter("ids", catalogId);
+        builder.appendQueryParameter("include", "raw-genres");
+        builder.appendQueryParameter("extend", "supportsSmartTransitions,spatialOffsets");
+        return builder.build().toString();
+    }
+
+    private void ensureSpatialMetaForItem(Object item) {
+        if (item == null) return;
+        try {
+            String storeId = reflectString(item, "getSubscriptionStoreId");
+            ensureSpatialMetaById(storeId);
+        } catch (ReflectiveOperationException ignored) {}
+    }
+
+    private void ensureSpatialMetaById(String storeId) {
+        if (storeId == null || !storeId.matches("[0-9]{1,20}")) return;
+        if (spatialOffsetsBySong.get(storeId) != null || spatialMetaFetched.contains(storeId)) return;
+        var fetch = spatialMetaFetch;
+        if (fetch != null && fetch.apply(storeId)) {
+            emit("tahoe-spatial-meta-requested store=" + storeId);
+        }
+    }
 
     /** Builds a direct flexml-analysis URL for one catalog id, reusing the
      *  query parameters (storefront/language) of an observed analysis URL. */
@@ -3211,6 +3701,7 @@ public final class TransitionDiagnostics extends XposedModule {
             try {
                 workers.execute(() -> {
                     boolean responseComplete = false;
+                    boolean retryingFallback = false;
                     try {
                         Object builder = copy.invoke(src);
                         setUrl.invoke(builder, target);
@@ -3245,7 +3736,9 @@ public final class TransitionDiagnostics extends XposedModule {
                                 String fallbackTarget = target.replace("include=raw-genres", "include=genres");
                                 emit("flex-raw-genres-fallback request=" + requestNumber + " status=" + code);
                                 var retry = scheduleFetchRef.get();
-                                if (retry != null) retry.apply(fallbackTarget);
+                                if (retry != null && retry.apply(fallbackTarget)) {
+                                    retryingFallback = true;
+                                }
                             }
                         } finally {
                             ((java.io.Closeable) reply).close();
@@ -3255,6 +3748,12 @@ public final class TransitionDiagnostics extends XposedModule {
                                 ? failure.getCause() : failure;
                         emit("flex-analysis-error reason=" + cause.getClass().getSimpleName());
                     } finally {
+                        if (!responseComplete && !retryingFallback) {
+                            String failedId = flexCatalogId(target);
+                            if (failedId != null && spatialMetaFetched.add(failedId)) {
+                                refreshCandidatePairInputs(failedId, null);
+                            }
+                        }
                         synchronized (attempted) {
                             inFlight.remove(target);
                             attempted.put(target, SystemClock.elapsedRealtime()
@@ -3276,6 +3775,11 @@ public final class TransitionDiagnostics extends XposedModule {
             String target = flexAnalysisUrlFor(example, storeId);
             return target != null && scheduleFetch.apply(target);
         };
+        spatialMetaFetch = storeId -> {
+            String example = lastAnalysisUrl.get();
+            String target = spatialMetaUrlFor(example, storeId);
+            return target != null && scheduleFetch.apply(target);
+        };
         Hooker probe = chain -> {
             if (active) {
                 Object source = original.get(chain.getThisObject());
@@ -3283,6 +3787,12 @@ public final class TransitionDiagnostics extends XposedModule {
                     String requestUrl = url.get(source).toString();
                     var targets = flexAnalysisUrls(requestUrl);
                     if (!targets.isEmpty()) {
+                        lastAnalysisUrl.set(requestUrl);
+                        lastAnalysisSource.set(source);
+                        lastAnalysisClient.set(callClient.get(chain.getThisObject()));
+                    } else if (lastAnalysisUrl.get() == null
+                            && requestUrl.startsWith("https://")
+                            && requestUrl.contains("music.apple.com/v1/catalog/")) {
                         lastAnalysisUrl.set(requestUrl);
                         lastAnalysisSource.set(source);
                         lastAnalysisClient.set(callClient.get(chain.getThisObject()));
@@ -3312,7 +3822,7 @@ public final class TransitionDiagnostics extends XposedModule {
             }
             var collection = builder.appendQueryParameter("ids", catalogId)
                     .appendQueryParameter("include", "flexml-analysis")
-                    .appendQueryParameter("extend", "supportsSmartTransitions").build();
+                    .appendQueryParameter("extend", "supportsSmartTransitions,spatialOffsets").build();
             return flexEndpoints(collection, catalogId);
         }
         if (!path.endsWith("/songs") || !"audio-analysis".equals(uri.getQueryParameter("include"))) return List.of();
@@ -3324,7 +3834,7 @@ public final class TransitionDiagnostics extends XposedModule {
             for (String value : uri.getQueryParameters(key)) builder.appendQueryParameter(key, value);
         }
         var base = builder.appendQueryParameter("include", "flexml-analysis")
-                .appendQueryParameter("extend", "supportsSmartTransitions").build();
+                .appendQueryParameter("extend", "supportsSmartTransitions,spatialOffsets").build();
         var targets = new ArrayList<String>(8);
         var catalogIds = ids.split(",", 5);
         for (int i = 0; i < Math.min(4, catalogIds.length); i++) {
@@ -3351,7 +3861,7 @@ public final class TransitionDiagnostics extends XposedModule {
                 for (String value : collection.getQueryParameters(key)) genres.appendQueryParameter(key, value);
             }
             genres.appendQueryParameter("include", "raw-genres");
-            genres.appendQueryParameter("extend", "supportsSmartTransitions");
+            genres.appendQueryParameter("extend", "supportsSmartTransitions,spatialOffsets");
             return List.of(collection.toString(), direct.build().toString(), genres.build().toString());
         }
         return List.of(collection.toString(), direct.build().toString());
@@ -3444,6 +3954,7 @@ public final class TransitionDiagnostics extends XposedModule {
         long catalogMs = -1;
         boolean parsedCatalogGenres = false;
         Boolean parsedSmartTransitionsSupport = null;
+        boolean parsedSpatialMeta = false;
         for (String field : List.of("data", "included")) {
             var entries = response.optJSONArray(field);
             if (entries == null) continue;
@@ -3461,6 +3972,22 @@ public final class TransitionDiagnostics extends XposedModule {
                         smartTransitionsSupportBySong.put(catalogId, support);
                         emit("tahoe-smart-transitions-support request=" + requestNumber
                                 + " catalogId=" + catalogId + " supported=" + support);
+                    }
+                    var spatialObj = songAttributes == null ? null : songAttributes.optJSONObject("spatialOffsets");
+                    var parsedSpatial = TahoeSpatialTiming.parseJson(spatialObj);
+                    if ((requestNumber > 0 || parsedSpatial != null) && spatialMetaFetched.add(catalogId)) {
+                        parsedSpatialMeta = true;
+                    }
+                    if (parsedSpatial != null) {
+                        spatialOffsetsBySong.put(catalogId, parsedSpatial);
+                        parsedSpatialMeta = true;
+                        emit("tahoe-spatial-offsets request=" + requestNumber
+                                + " catalogId=" + catalogId
+                                + " closeMatch=" + parsedSpatial.isCloseMatch()
+                                + " timeDriftSec=" + parsedSpatial.timeDriftSec()
+                                + " startOffsetSec=" + parsedSpatial.startOffsetSec()
+                                + " endOffsetSec=" + parsedSpatial.endOffsetSec()
+                                + " points=" + parsedSpatial.points().size());
                     }
                     var genreNames = songAttributes == null ? null : songAttributes.optJSONArray("genreNames");
                     var songRelationships = resource.optJSONObject("relationships");
@@ -3589,8 +4116,11 @@ public final class TransitionDiagnostics extends XposedModule {
             responseDurations.put(catalogId, catalogMs);
             parsedMask |= 2;
         }
-        if (parsedCatalogGenres || parsedSmartTransitionsSupport != null) parsedMask |= 2;
-        if (Boolean.FALSE.equals(parsedSmartTransitionsSupport)) {
+        if (parsedCatalogGenres || parsedSmartTransitionsSupport != null || parsedSpatialMeta) parsedMask |= 2;
+        if (requestNumber > 0 && parsedSpatialMeta) {
+            reevaluateSpatialOnMetaArrival(catalogId);
+        }
+        if (Boolean.FALSE.equals(parsedSmartTransitionsSupport) || parsedSpatialMeta) {
             refreshCandidatePairInputs(catalogId, null);
         }
         if (resources == 1 && songTempo != null) {
@@ -3709,6 +4239,104 @@ public final class TransitionDiagnostics extends XposedModule {
     private final android.util.LruCache<String, List<TahoeVocalInterval>> vocalsByAnalysisId =
             new android.util.LruCache<>(128);
 
+    private List<TahoeVocalInterval> vocalsFor(String analysisId) {
+        if (analysisId == null) return null;
+        List<TahoeVocalInterval> intervals = vocalsByAnalysisId.get(analysisId);
+        if (intervals == null && loadVocalsLocalDataIfPresent(analysisId)) {
+            intervals = vocalsByAnalysisId.get(analysisId);
+        }
+        return intervals;
+    }
+
+    private boolean loadVocalsLocalDataIfPresent(String analysisId) {
+        if (analysisId == null || !analysisId.matches("[0-9]{1,20}")) return false;
+        if (vocalsByAnalysisId.get(analysisId) != null) return true;
+        java.io.File dir = flexLocalDataDir;
+        if (dir == null || !vocalDiskChecked.add(analysisId)) return false;
+        java.io.File file = new java.io.File(dir, analysisId + "_vocals.json");
+        if (!file.isFile()) return false;
+        long len = file.length();
+        if (len <= 0 || len > 1024 * 1024) return false;
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+            org.json.JSONArray entries = new org.json.JSONArray(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+            List<TahoeVocalInterval> decoded = new ArrayList<>(entries.length());
+            for (int i = 0; i < entries.length(); i++) {
+                org.json.JSONArray tuple = entries.getJSONArray(i);
+                if (tuple.length() != 3) return false;
+                double start = tuple.getDouble(0);
+                double end = tuple.getDouble(1);
+                double rawStrength = tuple.getDouble(2);
+                int strength = (int) rawStrength;
+                if (!Double.isFinite(start) || !Double.isFinite(end) || !Double.isFinite(rawStrength)
+                        || start < 0 || end <= start || rawStrength != strength || strength < 0 || strength >= 5) {
+                    return false;
+                }
+                decoded.add(new TahoeVocalInterval(start, end, strength));
+            }
+            vocalsByAnalysisId.put(analysisId, List.copyOf(decoded));
+            vocalDiskChecked.remove(analysisId);
+            emit("tahoe-vocal-local-hit id=" + analysisId + " intervals=" + decoded.size());
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void persistVocalsLocalData(String analysisId, List<TahoeVocalInterval> intervals) {
+        java.io.File dir = flexLocalDataDir;
+        if (dir == null || analysisId == null || !analysisId.matches("[0-9]{1,20}")
+                || intervals == null) return;
+        List<TahoeVocalInterval> copy = List.copyOf(intervals);
+        Thread thread = new Thread(() -> {
+            try {
+                org.json.JSONArray payload = new org.json.JSONArray();
+                for (TahoeVocalInterval interval : copy) {
+                    org.json.JSONArray tuple = new org.json.JSONArray();
+                    tuple.put(interval.startSeconds());
+                    tuple.put(interval.endSeconds());
+                    tuple.put(interval.strength());
+                    payload.put(tuple);
+                }
+                byte[] bytes = payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if (bytes.length == 0 || bytes.length > 1024 * 1024) return;
+                if (!dir.isDirectory() && !dir.mkdirs()) return;
+                java.io.File dst = new java.io.File(dir, analysisId + "_vocals.json");
+                if (dst.isFile() && dst.length() == bytes.length) {
+                    try {
+                        byte[] existing = java.nio.file.Files.readAllBytes(dst.toPath());
+                        if (java.util.Arrays.equals(existing, bytes)) {
+                            vocalDiskChecked.remove(analysisId);
+                            emit("tahoe-vocal-local-unchanged id=" + analysisId
+                                    + " intervals=" + copy.size() + " bytes=" + bytes.length);
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        // Fall through to replace.
+                    }
+                }
+                java.io.File tmp = new java.io.File(dir, analysisId + "_vocals.json.tmp");
+                try (var out = new java.io.FileOutputStream(tmp, false)) {
+                    out.write(bytes);
+                }
+                if (!tmp.renameTo(dst)) {
+                    try (var out = new java.io.FileOutputStream(dst, false)) {
+                        out.write(bytes);
+                    }
+                    tmp.delete();
+                }
+                vocalDiskChecked.remove(analysisId);
+                emit("tahoe-vocal-local-updated id=" + analysisId
+                        + " intervals=" + copy.size() + " bytes=" + bytes.length);
+            } catch (Exception ignored) {
+                // Best effort only.
+            }
+        }, "am-vocal-local-save");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
     private void installAnalysisKeyProbe(ClassLoader loader) throws ReflectiveOperationException {
         HostSymbols sym = this.hostSymbols;
         Class<?> descriptor = Class.forName(sym.serialDescriptorClass(), false, loader);
@@ -3722,103 +4350,114 @@ public final class TransitionDiagnostics extends XposedModule {
         Method finishTree = exact(tree, sym.jsonTreeEndMethod(), void.class, descriptor);
         hook(finishTree).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
             AnalysisDecode current = analysisDecode.get();
-            if (current != null && (TARGET + ".mediaapi.models.AudioAnalysis")
+            if ((TARGET + ".mediaapi.models.AudioAnalysis")
                     .equals(serialName.invoke(chain.getArg(0)))) {
                 Object object = objectField.get(chain.getThisObject());
                 if (members.get(object) instanceof java.util.Map<?, ?> entity
                         && jsonObject.isInstance(entity.get("attributes"))
                         && members.get(entity.get("attributes")) instanceof java.util.Map<?, ?> fields) {
-                    current.attributeObjects++;
-                    current.vocals |= fields.containsKey("vocalActivity") || fields.containsKey("vocalActivities");
-                    current.loudness |= fields.containsKey("loudnessCurve");
-                    Object phrases = fields.get("phrases");
-                    int phraseCount = -1;
-                    int phraseBounds = 0;
-                    if (phrases instanceof List<?> entries) {
-                        phraseCount = entries.size();
-                        for (Object entry : entries) {
-                            if (jsonObject.isInstance(entry)
-                                    && members.get(entry) instanceof java.util.Map<?, ?> interval
-                                    && interval.containsKey("startInMilliseconds")
-                                    && interval.containsKey("endInMilliseconds")) {
-                                phraseBounds++;
-                            }
-                        }
-                    }
-                    emit("analysis-phrase-shape source=" + current.source
-                            + " phraseKey=" + fields.containsKey("phrases")
-                            + " phrases=" + phraseCount + " withBounds=" + phraseBounds);
-                    String id = String.valueOf(entity.get("id"));
-                    if (id.matches("\"[0-9]+\"")) {
-                        id = id.substring(1, id.length() - 1);
-                        vocalsByAnalysisId.remove(id);
-                    } else {
-                        id = null;
-                    }
-                    for (String key : List.of("vocalActivity", "vocalActivities")) {
-                        if (!fields.containsKey(key)) continue;
-                        Object value = fields.get(key);
-                        int intervals = -1;
-                        int complete = 0;
-                        int validTimes = 0;
-                        int unknownStrength = 0;
-                        int[] strengths = new int[5];
-                        int[] alternateStrengths = new int[4];
-                        List<TahoeVocalInterval> decoded = new ArrayList<>();
-                        if (value instanceof List<?> entries) {
-                            intervals = entries.size();
-                            for (Object entry : entries) {
-                                if (jsonObject.isInstance(entry)
-                                        && members.get(entry) instanceof java.util.Map<?, ?> interval
-                                        && interval.containsKey("startInMilliseconds")
-                                        && interval.containsKey("endInMilliseconds")
-                                        && interval.containsKey("strength")) {
-                                    complete++;
-                                    double start = Double.NaN;
-                                    double end = Double.NaN;
-                                    try {
-                                        start = Double.parseDouble(String.valueOf(interval.get("startInMilliseconds")));
-                                        end = Double.parseDouble(String.valueOf(interval.get("endInMilliseconds")));
-                                        if (Double.isFinite(start) && Double.isFinite(end) && start >= 0 && end > start) {
-                                            validTimes++;
-                                        }
-                                    } catch (NumberFormatException ignored) {
-                                        // Count malformed or nonnumeric intervals without logging their values.
-                                    }
-                                    int bucket = switch (String.valueOf(interval.get("strength"))) {
-                                        case "\"veryLow\"" -> 0;
-                                        case "\"low\"" -> 1;
-                                        case "\"medium\"" -> 2;
-                                        case "\"high\"" -> 3;
-                                        case "\"veryHigh\"" -> 4;
-                                        case "\"very-low\"" -> 5;
-                                        case "\"very-high\"" -> 6;
-                                        case "\"very_low\"" -> 7;
-                                        case "\"very_high\"" -> 8;
-                                        default -> -1;
-                                    };
-                                    if (bucket < 0) unknownStrength++;
-                                    else if (bucket < strengths.length) strengths[bucket]++;
-                                    else alternateStrengths[bucket - strengths.length]++;
-                                    int tahoeStrength = bucket == 5 ? 0 : bucket == 6 ? 4 : bucket;
-                                    if (tahoeStrength >= 0 && tahoeStrength < 5
-                                            && Double.isFinite(start) && Double.isFinite(end)
-                                            && start >= 0 && end > start) {
-                                        decoded.add(new TahoeVocalInterval(start / 1000.0, end / 1000.0, tahoeStrength));
+                    boolean hasVocalField = fields.containsKey("vocalActivity")
+                            || fields.containsKey("vocalActivities");
+                    if (current != null || hasVocalField) {
+                        String source = current != null ? current.source : "untracked";
+                        if (current != null) {
+                            current.attributeObjects++;
+                            current.vocals |= hasVocalField;
+                            current.loudness |= fields.containsKey("loudnessCurve");
+                            Object phrases = fields.get("phrases");
+                            int phraseCount = -1;
+                            int phraseBounds = 0;
+                            if (phrases instanceof List<?> entries) {
+                                phraseCount = entries.size();
+                                for (Object entry : entries) {
+                                    if (jsonObject.isInstance(entry)
+                                            && members.get(entry) instanceof java.util.Map<?, ?> interval
+                                            && interval.containsKey("startInMilliseconds")
+                                            && interval.containsKey("endInMilliseconds")) {
+                                        phraseBounds++;
                                     }
                                 }
                             }
+                            emit("analysis-phrase-shape source=" + source
+                                    + " phraseKey=" + fields.containsKey("phrases")
+                                    + " phrases=" + phraseCount + " withBounds=" + phraseBounds);
+                        } else if (vocalStreamMissedLogged.compareAndSet(false, true)) {
+                            emit("analysis-http-stream-missed source=untracked");
                         }
-                        if (id != null && decoded.size() == intervals) {
-                            vocalsByAnalysisId.put(id, List.copyOf(decoded));
-                            refreshCandidatePairInputs(null, id);
+                        String id = String.valueOf(entity.get("id"));
+                        if (id.matches("\"[0-9]+\"")) {
+                            id = id.substring(1, id.length() - 1);
+                            vocalsByAnalysisId.remove(id);
+                        } else {
+                            id = null;
                         }
-                        emit("analysis-vocal-join eligible=" + (id != null && decoded.size() == intervals));
-                        emit("analysis-vocal-shape source=" + current.source + " field=" + key
-                                + " intervals=" + intervals + " completeKeys=" + complete
-                                + " validTimes=" + validTimes + " unknownStrength=" + unknownStrength
-                                + " strengthCounts=" + java.util.Arrays.toString(strengths).replace(" ", "")
-                                + " alternateCounts=" + java.util.Arrays.toString(alternateStrengths).replace(" ", ""));
+                        for (String key : List.of("vocalActivity", "vocalActivities")) {
+                            if (!fields.containsKey(key)) continue;
+                            Object value = fields.get(key);
+                            int intervals = -1;
+                            int complete = 0;
+                            int validTimes = 0;
+                            int unknownStrength = 0;
+                            int[] strengths = new int[5];
+                            int[] alternateStrengths = new int[4];
+                            List<TahoeVocalInterval> decoded = new ArrayList<>();
+                            if (value instanceof List<?> entries) {
+                                intervals = entries.size();
+                                for (Object entry : entries) {
+                                    if (jsonObject.isInstance(entry)
+                                            && members.get(entry) instanceof java.util.Map<?, ?> interval
+                                            && interval.containsKey("startInMilliseconds")
+                                            && interval.containsKey("endInMilliseconds")
+                                            && interval.containsKey("strength")) {
+                                        complete++;
+                                        double start = Double.NaN;
+                                        double end = Double.NaN;
+                                        try {
+                                            start = Double.parseDouble(String.valueOf(interval.get("startInMilliseconds")));
+                                            end = Double.parseDouble(String.valueOf(interval.get("endInMilliseconds")));
+                                            if (Double.isFinite(start) && Double.isFinite(end) && start >= 0 && end > start) {
+                                                validTimes++;
+                                            }
+                                        } catch (NumberFormatException ignored) {
+                                            // Count malformed or nonnumeric intervals without logging their values.
+                                        }
+                                        int bucket = switch (String.valueOf(interval.get("strength"))) {
+                                            case "\"veryLow\"" -> 0;
+                                            case "\"low\"" -> 1;
+                                            case "\"medium\"" -> 2;
+                                            case "\"high\"" -> 3;
+                                            case "\"veryHigh\"" -> 4;
+                                            case "\"very-low\"" -> 5;
+                                            case "\"very-high\"" -> 6;
+                                            case "\"very_low\"" -> 7;
+                                            case "\"very_high\"" -> 8;
+                                            default -> -1;
+                                        };
+                                        if (bucket < 0) unknownStrength++;
+                                        else if (bucket < strengths.length) strengths[bucket]++;
+                                        else alternateStrengths[bucket - strengths.length]++;
+                                        int tahoeStrength = bucket == 5 ? 0 : bucket == 6 ? 4 : bucket;
+                                        if (tahoeStrength >= 0 && tahoeStrength < 5
+                                                && Double.isFinite(start) && Double.isFinite(end)
+                                                && start >= 0 && end > start) {
+                                            decoded.add(new TahoeVocalInterval(start / 1000.0, end / 1000.0, tahoeStrength));
+                                        }
+                                    }
+                                }
+                            }
+                            if (id != null && decoded.size() == intervals) {
+                                List<TahoeVocalInterval> copy = List.copyOf(decoded);
+                                vocalsByAnalysisId.put(id, copy);
+                                persistVocalsLocalData(id, copy);
+                                refreshCandidatePairInputs(null, id);
+                            }
+                            emit("analysis-vocal-join eligible=" + (id != null && decoded.size() == intervals));
+                            emit("analysis-vocal-shape source=" + source + " field=" + key
+                                    + " intervals=" + intervals + " completeKeys=" + complete
+                                    + " validTimes=" + validTimes + " unknownStrength=" + unknownStrength
+                                    + " strengthCounts=" + java.util.Arrays.toString(strengths).replace(" ", "")
+                                    + " alternateCounts=" + java.util.Arrays.toString(alternateStrengths).replace(" ", ""));
+                        }
                     }
                 }
             }
@@ -3857,7 +4496,7 @@ public final class TransitionDiagnostics extends XposedModule {
             try {
                 Object result = chain.proceed();
                 if (active && result != null && chain.getArg(0) instanceof String analysisId) {
-                    List<TahoeVocalInterval> intervals = vocalsByAnalysisId.get(analysisId);
+                    List<TahoeVocalInterval> intervals = vocalsFor(analysisId);
                     java.util.Set<?> requested = fetchIds.get();
                     if (intervals == null && requested != null && requested.contains(analysisId)
                             && !"0".equals(analysisId)) {
@@ -3980,7 +4619,7 @@ public final class TransitionDiagnostics extends XposedModule {
                 Object grid = input == null ? null : getBeats.invoke(input);
                 Object loudness = input == null ? null : getCurve.invoke(input);
                 String analysisId = input == null ? null : (String) getAnalysisId.invoke(input);
-                List<TahoeVocalInterval> vocals = analysisId == null ? null : vocalsByAnalysisId.get(analysisId);
+                List<TahoeVocalInterval> vocals = vocalsFor(analysisId);
                 probeTahoeVocals(vocals, grid, getBeatTimes, getBarTimes, "feature");
                 int sampleCount = arrayLength(getValues, loudness);
                 long durationMs = (Long) chain.getArg(1);
@@ -4091,6 +4730,46 @@ public final class TransitionDiagnostics extends XposedModule {
         var audioSink = renderer.getDeclaredField("audioSink");
         FADE_RENDERERS_FIELD = renderers;
         RENDERER_AUDIO_SINK_FIELD = audioSink;
+        Class<?> mcRendererRef = null;
+        try {
+            Class<?> mcRenderer = Class.forName(audio + "MediaCodecAudioRenderer", false, loader);
+            mcRendererRef = mcRenderer;
+            var mcAudioSink = mcRenderer.getDeclaredField("audioSink");
+            mcAudioSink.setAccessible(true);
+            MEDIA_CODEC_AUDIO_SINK_FIELD = mcAudioSink;
+            Method mcOnStreamChanged = null;
+            for (Class<?> cur = mcRenderer; cur != null && mcOnStreamChanged == null; cur = cur.getSuperclass()) {
+                for (Method m : cur.getDeclaredMethods()) {
+                    if (m.getName().equals("onStreamChanged")
+                            && m.getParameterCount() >= 2
+                            && m.getParameterTypes()[1] == long.class) {
+                        mcOnStreamChanged = m;
+                        break;
+                    }
+                }
+            }
+            if (mcOnStreamChanged != null) {
+                mcOnStreamChanged.setAccessible(true);
+                hook(mcOnStreamChanged).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object rendererObject = chain.getThisObject();
+                    try {
+                        Object s = audioSinkOf(rendererObject);
+                        if (s != null) SINK_CHANNELS.remove(s);
+                    } catch (ReflectiveOperationException | RuntimeException ignored) {}
+                    long offsetUs = (Long) chain.getArg(1);
+                    TahoeAudioProcessor processor = TahoeAudioProcessor.forOwner(rendererObject);
+                    if (processor != null) {
+                        processor.setRendererOffset(offsetUs);
+                        emit("tahoe-dsp-stream-offset serial=" + processor.serial()
+                                + " kind=media-codec-audio offsetUs=" + offsetUs);
+                    }
+                    return chain.proceed();
+                });
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            emit("tahoe-media-codec-renderer-hook-skip reason=" + failure.getClass().getSimpleName());
+        }
+        final Class<?> mcRendererClass = mcRendererRef;
         TahoeAudioProcessor.setConfigureListener(this::onProcessorConfigured);
         var soundCheckEnabled = renderer.getDeclaredField("isSoundCheckEnabled");
         var soundCheckGain = renderer.getDeclaredField("soundCheckGain");
@@ -4168,6 +4847,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     int rate = (Integer) chain.getArg(2);
                     String format = TahoeAudioQuality.encodingName(encoding) + "/" + rate + "/" + channels;
                     SINK_FORMATS.put(owner, format);
+                    SINK_CHANNELS.put(owner, channels);
                             AudioTrack track = (AudioTrack) outputTrack.get(owner);
                     emit("tahoe-sink-configure object=" + id(owner) + " format=" + format
                             + " track=" + (track == null ? "none" : id(track))
@@ -4221,6 +4901,8 @@ public final class TransitionDiagnostics extends XposedModule {
         if (onStreamChanged != null) {
             hook(onStreamChanged).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object rendererObject = chain.getThisObject();
+                Object s = audioSinkOf(rendererObject);
+                if (s != null) SINK_CHANNELS.remove(s);
                 long offsetUs = (Long) chain.getArg(1);
                 TahoeAudioProcessor processor = TahoeAudioProcessor.forOwner(rendererObject);
                 if (processor != null) {
@@ -4273,7 +4955,8 @@ public final class TransitionDiagnostics extends XposedModule {
                                     Object[] array = (Object[]) renderers.get(control);
                                     int index = (Integer) rendererIndex.invoke(holder);
                                     if (index >= 0 && index < array.length
-                                            && renderer.isInstance(array[index])) {
+                                            && (renderer.isInstance(array[index])
+                                                || (mcRendererClass != null && mcRendererClass.isInstance(array[index])))) {
                                         if (needsProcessorGain) {
                                             gain = transitionGain(window, lane, songDelta, array[index]);
                                             if (!Float.isFinite(gain)) return chain.proceed();
@@ -4308,6 +4991,43 @@ public final class TransitionDiagnostics extends XposedModule {
                     }
                     return chain.proceed();
                 });
+        if (mcRendererClass != null) {
+            try {
+                hook(exact(mcRendererClass, "handleMessage", void.class, int.class, Object.class))
+                        .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                            if ((Integer) chain.getArg(0) == 2) {
+                                var override = gainOverride.get();
+                                if (override != null && override.renderer() == chain.getThisObject()) {
+                                    logGainOverride(override);
+                                    return chain.proceed(new Object[]{2, override.gain()});
+                                }
+                            }
+                            return chain.proceed();
+                        });
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                emit("tahoe-media-codec-handle-message-skip reason=" + failure.getClass().getSimpleName());
+            }
+            // Apple Music 7.1.0 (1635 / 7.1.0-beta): SVMediaCodecAudioRenderer overrides
+            // handleMessage(int, Object) and handles msg == 2 directly without calling super.
+            try {
+                Class<?> svMcRenderer = Class.forName(
+                        TARGET + ".playback.renderer.SVMediaCodecAudioRenderer", false, loader);
+                Method svHandle = svMcRenderer.getDeclaredMethod("handleMessage", int.class, Object.class);
+                svHandle.setAccessible(true);
+                hook(svHandle).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    if ((Integer) chain.getArg(0) == 2) {
+                        var override = gainOverride.get();
+                        if (override != null && override.renderer() == chain.getThisObject()) {
+                            logGainOverride(override);
+                            return chain.proceed(new Object[]{2, override.gain()});
+                        }
+                    }
+                    return chain.proceed();
+                });
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 1626/1629/1631 do not override handleMessage on SVMediaCodecAudioRenderer.
+            }
+        }
     }
 
     private void logGainOverride(GainOverride override) {
@@ -4430,9 +5150,9 @@ public final class TransitionDiagnostics extends XposedModule {
             }
         }
         List<TahoeVocalInterval> followVocals = pair.followAnalysisId() == null
-                ? pair.vocals() : vocalsByAnalysisId.get(pair.followAnalysisId());
+                ? pair.vocals() : vocalsFor(pair.followAnalysisId());
         List<TahoeVocalInterval> leadVocals = pair.leadAnalysisId() == null
-                ? pair.leadVocals() : vocalsByAnalysisId.get(pair.leadAnalysisId());
+                ? pair.leadVocals() : vocalsFor(pair.leadAnalysisId());
         var refreshed = new PendingCandidatePair(pair.lead(), pair.follow(),
                 pair.leadStoreId(), pair.followStoreId(), followVocals, pair.loudness(),
                 pair.leadLoudness(), leadVocals, pair.leadMusic(), pair.followMusic(),
@@ -4521,7 +5241,12 @@ public final class TransitionDiagnostics extends XposedModule {
                 continue;
             }
             long length = TahoeBeatRecipeSupport.recipeLength(style);
-            var prepared = TahoeDuration.prepareBeatPairFromStructure(outgoing, incoming, multiplier,
+            // 25G83 scales incoming by multiplier (Doubled/Copy/Halved) before
+            // truncating to the recipe length so half-tempo 16-bar styles reach 32 bars.
+            var scaledTransform = TahoeRegionTransform.scaled(
+                    followBoundaries, multiplier, incoming, follow.events());
+            var scaledIncoming = scaledTransform == null ? incoming : scaledTransform.candidate();
+            var prepared = TahoeDuration.prepareBeatPairFromStructure(outgoing, scaledIncoming, multiplier,
                     length, lead.events(), follow.events());
             if (prepared == null) {
                 ranking.offer(style, 0, null);
@@ -4554,12 +5279,9 @@ public final class TransitionDiagnostics extends XposedModule {
                     ? Double.NaN : placement.assetDurationUs() / 1_000_000.0;
             double followSeconds = placement == null || placement.incomingAssetDurationUs() == null
                     ? Double.NaN : placement.incomingAssetDurationUs() / 1_000_000.0;
-            // 25G83 duration gate: preferred transition duration plus the
-            // outgoing/incoming boundary caps. Unknown duration is not a reject.
+            // 25G83 0x27ecc23d4 / 0x27ecc29f0: boundary offset checks via TahoeSongTimingBounds.
             if (!TahoeTransitionComplexity.fitsOutgoing(
                         leadSeconds, leadCandidate.start(), leadCandidate.end())
-                    || !TahoeTransitionComplexity.fitsPreferred(
-                        followSeconds, scaled.start(), scaled.end())
                     || !TahoeTransitionComplexity.fitsIncoming(
                         followSeconds, scaled.start(), scaled.end())) {
                 ranking.offer(style, 0, null);
@@ -4568,7 +5290,10 @@ public final class TransitionDiagnostics extends XposedModule {
             // The execution window must be the same object that was scored.
             var followCandidate = scaled;
             var after = placement == null ? TahoePolicySelector.Admission.UNKNOWN
-                    : TahoePolicyRequest.naturalFullComplexity(placement.outgoingUs(), placement.assetDurationUs(), placement.incomingAssetDurationUs())
+                    : TahoePolicyRequest.naturalFullComplexity(
+                            placement.outgoingUs(), placement.assetDurationUs(),
+                            placement.incomingAssetDurationUs(),
+                            TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS)
                             .candidateBounds(leadCandidate.start(), leadCandidate.end(), followCandidate.end());
             if (!ranking.acceptPlacement(style, after)) continue;
             double leadBpm = leadTempos.at(leadCandidate);
@@ -4578,17 +5303,16 @@ public final class TransitionDiagnostics extends XposedModule {
                 ranking.offer(style, 0, null);
                 continue;
             }
-            int beforeTag = TahoeDuration.pairTempoRelationship(leadBpm, baseBpm);
+            // 25G83 0x27eccc4f4.c:218-221: Style 12 evaluates both beforeTag (0.16)
+            // and afterTag (0.287) on the post-shift scaled incoming BPM.
             int scaledTag = TahoeDuration.pairTempoRelationship(leadBpm, followBpm);
-            // 25G83 0x27ecccd08/0x27ecccd28: the same tempo pair is evaluated
-            // twice. Style 12 uses 0.16 for "before" and 0.287 for "after",
-            // and the after tag must use the scaled incoming BPM.
+            int beforeTag = style == 12 ? scaledTag
+                    : TahoeDuration.pairTempoRelationship(leadBpm, baseBpm);
             int afterTag = style == 12
                     ? TahoeBeatRecipeScoring.styleTwelveAfterTag(leadBpm, followBpm)
                     : scaledTag;
             int scaledVocalEvent = (int) scaled.firstBeat() - 4;
-            boolean leadingVocals = scaledVocalEvent >= 0
-                    && follow.events().get(scaledVocalEvent).scale() != 0 && vocalCount > 0
+            boolean leadingVocals = scaledVocalEvent >= 0 && vocalCount > 0
                     && TahoeDuration.leadingVocals(vocalMap, vocalCount,
                             follow.events().get(scaledVocalEvent).time());
             double vocalCoverage = TahoeVocalActivity.coverage(pending.vocals(),
@@ -4647,6 +5371,7 @@ public final class TransitionDiagnostics extends XposedModule {
                 TahoeDuration.loudnessMap(pending.leadLoudness(), leadMs),
                 TahoeDuration.loudnessMap(loudness, followMs));
         observePolicyTempos(pending.placement(), lead, follow);
+        observePolicyGenres(pending.placement(), pending.leadStoreId(), pending.followStoreId());
         String pair = " leadItem=" + leadId + " followItem=" + followId;
         if (pending.placement() != null) {
             emit("tahoe-debug-song role=lead item=" + leadId + " "
@@ -4703,12 +5428,144 @@ public final class TransitionDiagnostics extends XposedModule {
                         probeLoudnessRegions(leadId, followId, leadMs, followMs,
                                 pending.leadLoudness(), loudness, lead, follow, pending.placement());
                     }
+                    boolean useCore27 = settings != null && settings.isCore27();
+                    var leadLoudnessMap = TahoeDuration.loudnessMap(pending.leadLoudness(), leadMs);
+                    if (useCore27 && FallbackPlaybackFixture.ALL_STYLES) {
+                        var loudnessMap27 = TahoeDuration.loudnessMap(loudness, followMs);
+                        int vocalCount27 = vocals == null ? 0 : vocals.size();
+                        var vocalMap27 = TahoeDuration.candidateBuffer(vocalCount27, 24);
+                        if (vocals != null) {
+                            for (var interval : vocals) {
+                                vocalMap27.putDouble(interval.startSeconds()).putDouble(interval.endSeconds())
+                                        .put((byte) interval.strength());
+                                vocalMap27.position(vocalMap27.position() + 7);
+                            }
+                        }
+                        var leadRegions27 = pending.leadVocals() == null ? null : pending.leadVocals().stream()
+                                .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
+                                .toList();
+                        var followRegions27 = vocals == null ? null : vocals.stream()
+                                .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
+                                .toList();
+                        TahoeSmartClockPlan.PlaybackEndState leadPrevious27 = null;
+                        TahoeSmartClockPlan.PlaybackEndState followPrevious27 = null;
+                        boolean contextReady27 = true;
+                        var placement27 = pending.placement();
+                        if (placement27 != null && placement27.leadHolder() != null
+                                && placement27.followHolder() != null
+                                && placement27.leadHolder() != placement27.followHolder()) {
+                            var contexts27 = playbackContexts.snapshot(
+                                    placement27.leadHolder(), placement27.followHolder());
+                            var leadDecision27 = TahoeBeatContextPolicy.decide(
+                                    contexts27.outgoing().known(), contexts27.outgoing().previous());
+                            var followDecision27 = TahoeBeatContextPolicy.decide(
+                                    contexts27.incoming().known(), contexts27.incoming().previous());
+                            contextReady27 = leadDecision27 != TahoeBeatContextPolicy.Decision.DEFER
+                                    && followDecision27 != TahoeBeatContextPolicy.Decision.DEFER;
+                            if (contextReady27) {
+                                leadPrevious27 = leadDecision27 == TahoeBeatContextPolicy.Decision.PRESENT
+                                        ? contexts27.outgoing().previous() : null;
+                                followPrevious27 = followDecision27 == TahoeBeatContextPolicy.Decision.PRESENT
+                                        ? contexts27.incoming().previous() : null;
+                            }
+                        }
+                        TahoePlanner27.Result res27 = null;
+                        if (contextReady27) {
+                            // C27-13: fail-closed on unresolved genre tree (do not synthesize
+                            // mainId=null tree from flat IDs, which breaks mode=2 override).
+                            var leadGenreTree = ruleTree(genreTree(leadGenre).tree());
+                            var followGenreTree = ruleTree(genreTree(followGenre).tree());
+                            int tonalityTag = TahoePlanner27.TONALITY_NONE;
+                            if (pending.leadMusic() != null && pending.followMusic() != null) {
+                                if (pending.leadMusic().eligibleStyle9_27(pending.followMusic())) {
+                                    tonalityTag |= TahoePlanner27.TONALITY_STYLE9_COMPATIBLE;
+                                }
+                                if (pending.leadMusic().eligibleStyle17_27(pending.followMusic())) {
+                                    tonalityTag |= TahoePlanner27.TONALITY_STYLE17_IDENTICAL;
+                                }
+                            }
+                            Double leadBpmObj = firstBpm(lead);
+                            Double followBpmObj = firstBpm(follow);
+                            double leadBpmVal = leadBpmObj != null && Double.isFinite(leadBpmObj) ? leadBpmObj : 0.0;
+                            double followBpmVal = followBpmObj != null && Double.isFinite(followBpmObj) ? followBpmObj : 0.0;
+                            double minOutSec = placement27 == null ? 0.0
+                                    : Math.max(0.0, placement27.outgoingUs() / 1_000_000.0)
+                                            + TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS;
+                            res27 = TahoePlanner27.planBeatMatched(
+                                    minOutSec,
+                                    lead.events(), lead.stableRanges(), lead.segments(),
+                                    leadMs / 1000.0, leadBpmVal, leadGenreTree, leadRegions27,
+                                    follow.events(), follow.stableRanges(), follow.segments(),
+                                    followMs / 1000.0, followBpmVal, followGenreTree, followRegions27,
+                                    leadLoudnessMap, loudnessMap27, loudnessMap27 == null ? 0 : loudness.length,
+                                    vocalMap27, vocalCount27, tonalityTag, leadPrevious27, followPrevious27);
+                        }
+                        TahoeBeatRanking.Winner<TahoeBeatCandidate> chosenWinner27 = null;
+                        TahoeBeatMatchedPlan proposal27 = null;
+                        TahoeTransitionPlan.DspRecipe27 dspRecipe27 = null;
+                        if (res27 != null) {
+                            dspRecipe27 = new TahoeTransitionPlan.DspRecipe27(
+                                    res27.outgoingRamps(), res27.incomingRamps());
+                            chosenWinner27 = new TahoeBeatRanking.Winner<>(
+                                    res27.styleId(), res27.score(), res27.candidate());
+                            proposal27 = TahoeDuration.preparedBeatPlan27(res27, leadId, followId);
+                            emit("tahoe-core27-selected" + pair
+                                    + " family=" + res27.family().name
+                                    + " style=" + res27.styleId()
+                                    + " score=" + fmt(res27.score())
+                                    + " outgoing=" + fmt(res27.candidate().outgoing().start())
+                                    + "-" + fmt(res27.candidate().outgoing().end())
+                                    + " incoming=" + fmt(res27.candidate().incoming().start())
+                                    + "-" + fmt(res27.candidate().incoming().end())
+                                    + " outRamps=" + res27.outgoingRamps().size()
+                                    + " inRamps=" + res27.incomingRamps().size());
+                        } else {
+                            emit("tahoe-core27-none" + pair
+                                    + " leadGenres=" + parseGenreIdSet(leadGenre)
+                                    + " followGenres=" + parseGenreIdSet(followGenre)
+                                    + " leadBpm=" + firstBpm(lead)
+                                    + " followBpm=" + firstBpm(follow));
+                        }
+                        if (proposal27 != null && chosenWinner27 != null) {
+                            emitExecutedBeatProjection(pair, lead, follow, chosenWinner27, proposal27);
+                        }
+                        boolean pendingPlan27 = !contextReady27 || (chosenWinner27 != null && proposal27 == null);
+                        List<TahoePolicySelector.Candidate<PolicyPayload>> policyCandidates27 = proposal27 == null
+                                ? List.of() : List.of(new TahoePolicySelector.Candidate<>(
+                                        TahoePolicySelector.Algorithm.BEAT_MATCHED, chosenWinner27.style(),
+                                        chosenWinner27.score(), new BeatPolicyPayload(proposal27, dspRecipe27)));
+                        if (placement27 != null) {
+                            synchronized (latestPlacements) {
+                                var session = allStylePolicies.get(placement27.control());
+                                if (session != null && session.placement() == placement27) {
+                                    session.beatProposalReady = proposal27 != null;
+                                    session.beatConcluded = !pendingPlan27;
+                                }
+                            }
+                            publishPolicyCandidates(placement27, TahoePolicySelector.Algorithm.BEAT_MATCHED,
+                                    !pendingPlan27, policyCandidates27);
+                            synchronized (latestPlacements) {
+                                if (isCurrentPlacement(placement27))
+                                    beatRecipeResult = new BeatRecipeResult(placement27, pendingPlan27, proposal27);
+                                else emit("tahoe-beat-proposal-discarded" + pair + " reason=stale-placement");
+                            }
+                        }
+                        emit("tahoe-beat-selection" + pair + " status="
+                                + (pendingPlan27 ? "pending-provider-inputs-or-plan" : "resolved")
+                                + " core=27"
+                                + " style=" + (chosenWinner27 == null ? -1 : chosenWinner27.style())
+                                + " proposalReady=" + (proposal27 != null)
+                                + " publication=legacy-style8 previous="
+                                + (!contextReady27 ? "deferred-unknown"
+                                    : (leadPrevious27 == null && followPrevious27 == null
+                                        ? "known-none" : "known-state")));
+                        return;
+                    }
                     // 25G83 0x27ecc95b0/0x27ecb7cc0: the incoming minimum is
                     // max(active style bar counts), not a literal 16.
                     long minBars = TahoeBeatRecipeSupport.minimumCandidateBars();
                     var outgoing = TahoeDuration.candidates(lead.events(), lead.stableRanges(),
                             true, leadMs / 1000.0, minBars);
-                    var leadLoudnessMap = TahoeDuration.loudnessMap(pending.leadLoudness(), leadMs);
                     if (outgoing != null && leadLoudnessMap != null) {
                         int beforeLoudness = outgoing.size();
                         var filtered = new ArrayList<TahoeDuration.Candidate>(outgoing.size());
@@ -4807,11 +5664,9 @@ public final class TransitionDiagnostics extends XposedModule {
                                 var scaled = transform == null ? null : transform.candidate();
                                 double leadSeconds = leadMs == null ? Double.NaN : leadMs / 1000.0;
                                 double followSeconds = followMs == null ? Double.NaN : followMs / 1000.0;
-                                if (scaled != null
+                                if (!FallbackPlaybackFixture.ALL_STYLES && scaled != null
                                         && (!TahoeTransitionComplexity.fitsOutgoing(
                                                 leadSeconds, leadCandidate.start(), leadCandidate.end())
-                                            || !TahoeTransitionComplexity.fitsPreferred(
-                                                followSeconds, scaled.start(), scaled.end())
                                             || !TahoeTransitionComplexity.fitsIncoming(
                                                 followSeconds, scaled.start(), scaled.end()))) {
                                     recipeRanking.offer(8, 0, null);
@@ -4823,8 +5678,7 @@ public final class TransitionDiagnostics extends XposedModule {
                                 double barScore = TahoeDuration.style8BarCount(
                                         scaled, multiplier, follow.events());
                                 int vocalEvent = scaled == null ? -1 : (int) scaled.firstBeat() - 4;
-                                boolean hasVocalAnchor = vocalEvent >= 0 && follow.events().get(vocalEvent).scale() != 0;
-                                boolean leadingVocals = hasVocalAnchor && vocalCount > 0
+                                boolean leadingVocals = vocalEvent >= 0 && vocalCount > 0
                                         && TahoeDuration.leadingVocals(vocalMap, vocalCount,
                                                 follow.events().get(vocalEvent).time());
                                 double vocalCoverage = scaled == null ? 0.0
@@ -4873,7 +5727,6 @@ public final class TransitionDiagnostics extends XposedModule {
                                         + " winner=" + (recipe.winner() == null ? "none" : recipe.winner().value()));
                             }
                             var selection = recipeRanking.select();
-                            boolean useCore27 = settings != null && settings.isCore27();
                             TahoeSmartClockPlan.PlaybackEndState leadPrevious = null;
                             TahoeSmartClockPlan.PlaybackEndState followPrevious = null;
                             boolean contextReady = true;
@@ -4897,60 +5750,9 @@ public final class TransitionDiagnostics extends XposedModule {
                                 }
                             }
                             TahoeBeatRanking.Winner<TahoeBeatCandidate> chosenWinner = selection.winner();
-                            TahoeBeatMatchedPlan proposal;
-                            TahoeTransitionPlan.DspRecipe27 dspRecipe27 = null;
-                            if (useCore27) {
-                                TahoePlanner27.Result res27 = null;
-                                if (!selection.pending() && contextReady) {
-                                    var leadGenreIds = parseGenreIdSet(leadGenre);
-                                    var followGenreIds = parseGenreIdSet(followGenre);
-                                    int tonalityTag = 0;
-                                    if (pending.leadMusic() != null && pending.followMusic() != null) {
-                                        tonalityTag = pending.leadMusic().eligibleWith(pending.followMusic()) ? 1 : -1;
-                                    }
-                                    Double leadBpmObj = firstBpm(lead);
-                                    Double followBpmObj = firstBpm(follow);
-                                    double leadBpmVal = leadBpmObj != null && Double.isFinite(leadBpmObj) ? leadBpmObj : 0.0;
-                                    double followBpmVal = followBpmObj != null && Double.isFinite(followBpmObj) ? followBpmObj : 0.0;
-                                    res27 = TahoePlanner27.planBeatMatched(
-                                            Math.max(0.0, pending.placement().outgoingUs() / 1_000_000.0) + 10.5,
-                                            lead.events(), lead.stableRanges(), lead.segments(),
-                                            leadMs / 1000.0, leadBpmVal, leadGenreIds, leadRegions,
-                                            follow.events(), follow.stableRanges(), follow.segments(),
-                                            followMs / 1000.0, followBpmVal, followGenreIds, followRegions,
-                                            leadLoudnessMap, loudnessMap, loudnessMap == null ? 0 : loudness.length,
-                                            vocalMap, vocalCount, tonalityTag, leadPrevious, followPrevious);
-                                }
-                                if (res27 != null) {
-                                    dspRecipe27 = new TahoeTransitionPlan.DspRecipe27(
-                                            res27.outgoingRamps(), res27.incomingRamps());
-                                    chosenWinner = new TahoeBeatRanking.Winner<>(
-                                            res27.styleId(), res27.score(), res27.candidate());
-                                    proposal = TahoeDuration.preparedBeatPlan27(res27, leadId, followId);
-                                    emit("tahoe-core27-selected" + pair
-                                            + " family=" + res27.family().name
-                                            + " style=" + res27.styleId()
-                                            + " score=" + fmt(res27.score())
-                                            + " outgoing=" + fmt(res27.candidate().outgoing().start())
-                                            + "-" + fmt(res27.candidate().outgoing().end())
-                                            + " incoming=" + fmt(res27.candidate().incoming().start())
-                                            + "-" + fmt(res27.candidate().incoming().end())
-                                            + " outRamps=" + res27.outgoingRamps().size()
-                                            + " inRamps=" + res27.incomingRamps().size());
-                                } else {
-                                    chosenWinner = null;
-                                    proposal = null;
-                                    emit("tahoe-core27-none" + pair
-                                            + " leadGenres=" + parseGenreIdSet(leadGenre)
-                                            + " followGenres=" + parseGenreIdSet(followGenre)
-                                            + " leadBpm=" + firstBpm(lead)
-                                            + " followBpm=" + firstBpm(follow));
-                                }
-                            } else {
-                                proposal = selection.pending() || !contextReady ? null
-                                        : TahoeDuration.preparedBeatPlan(selection.winner(), leadId, followId,
-                                                lead.events(), follow.events(), leadPrevious, followPrevious);
-                            }
+                            TahoeBeatMatchedPlan proposal = selection.pending() || !contextReady ? null
+                                    : TahoeDuration.preparedBeatPlan(selection.winner(), leadId, followId,
+                                            lead.events(), follow.events(), leadPrevious, followPrevious);
                             if (proposal != null && chosenWinner != null) {
                                 emitExecutedBeatProjection(pair, lead, follow,
                                         chosenWinner, proposal);
@@ -4960,7 +5762,7 @@ public final class TransitionDiagnostics extends XposedModule {
                             List<TahoePolicySelector.Candidate<PolicyPayload>> policyCandidates = proposal == null
                                     ? List.of() : List.of(new TahoePolicySelector.Candidate<>(
                                             TahoePolicySelector.Algorithm.BEAT_MATCHED, chosenWinner.style(),
-                                            chosenWinner.score(), new BeatPolicyPayload(proposal, dspRecipe27)));
+                                            chosenWinner.score(), new BeatPolicyPayload(proposal, null)));
                             synchronized (latestPlacements) {
                                 var session = allStylePolicies.get(pending.placement().control());
                                 if (session != null && session.placement() == pending.placement()) {
@@ -4977,7 +5779,7 @@ public final class TransitionDiagnostics extends XposedModule {
                             }
                             emit("tahoe-beat-selection" + pair + " status="
                                     + (pendingPlan ? "pending-provider-inputs-or-plan" : "resolved")
-                                    + " core=" + (useCore27 ? "27" : "26")
+                                    + " core=26"
                                     + " style=" + (chosenWinner == null ? -1 : chosenWinner.style())
                                     + " proposalReady=" + (proposal != null)
                                     + " publication=legacy-style8 previous="
@@ -5028,7 +5830,7 @@ public final class TransitionDiagnostics extends XposedModule {
                                 emitStyleEightBeatProjection(pair, "incoming", follow.events(), followWinner,
                                         schedule.incoming());
                                 var gains = TahoeDuration.projectStyleEightGain(effects, schedule);
-                                emit("tahoe-style8-gain-projection" + pair + " transitionWindows=" + gains);
+                                emit("tahoe-style8-gain-projection" + pair + " outgoingSongDeltaWindows=" + gains);
                                 var computedTarget = new TahoeBeatMatchedPlan(8, leadId, followId,
                                         Math.round(schedule.outgoing().songStart() * 1_000_000),
                                         Math.round(schedule.incoming().songStart() * 1_000_000),
@@ -5197,8 +5999,9 @@ public final class TransitionDiagnostics extends XposedModule {
                             followMs / 1000.0, followTempo.events(), start, transitionSeconds);
                     local = TahoeSmartCrossFade.truncateStylingRegions(styling, leadMs / 1000.0);
                     if (local != null) {
+                        boolean useCore27 = settings != null && settings.isCore27();
                         for (var score : TahoeSmartCrossFade.scoreCandidates(local, incomingTag,
-                                nonSilentSeconds, true)) {
+                                nonSilentSeconds, true, useCore27)) {
                             if (Double.isFinite(score.score()) && score.score() > localScore) {
                                 localScore = score.score();
                                 localStyle = score.style();
@@ -5304,7 +6107,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     start = Double.NaN;
                 }
                 int incomingTag = TahoeSmartCrossFade.sectionTrendTag(followMap, firstSection, false);
-                boolean incomingTrend = incomingTag >= 0;
+                boolean incomingTrend = TahoeSmartCrossFade.isIncomingTrendAccepted(incomingTag);
                 emit("tahoe-smart-incoming" + pair + " sectionStartSeconds=" + firstSection.start().time()
                         + " sectionEndSeconds=" + firstSection.end().time()
                         + " nonSilentStartSeconds=" + nonSilent
@@ -5343,17 +6146,20 @@ public final class TransitionDiagnostics extends XposedModule {
                 // before the hook was installed. Fall back to the catalog duration,
                 // which is also the module's planning duration.
                 var catalogProjection = TahoeSmartCrossFade.outgoingAfterPlacement(
-                        truncated, requestOutgoingUs, leadMs / 1000.0);
+                        truncated, requestOutgoingUs, leadMs / 1000.0,
+                        TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS);
                 var assetProjection = assetDurationUs == null ? catalogProjection
                         : TahoeSmartCrossFade.outgoingAfterPlacement(
-                                truncated, requestOutgoingUs, assetDurationUs / 1_000_000.0);
+                                truncated, requestOutgoingUs, assetDurationUs / 1_000_000.0,
+                                TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS);
                 emit("tahoe-smart-outgoing-after-projection" + pair
                         + " outgoingPeriodUs=" + requestOutgoingUs + " catalogDurationMs=" + leadMs
                         + " catalogPlacement=" + catalogProjection
                         + " observedAssetDurationUs=" + assetDurationUs + " assetPlacement=" + assetProjection);
                 double nonSilentSeconds = TahoeSmartCrossFade.outgoingNonSilentDuration(leadMap, sectionEnd);
+                boolean useCore27 = settings != null && settings.isCore27();
                 // Tahoe only admits Smart for the late-to-early placement.
-                var scores = TahoeSmartCrossFade.scoreCandidates(truncated, incomingTag, nonSilentSeconds, true);
+                var scores = TahoeSmartCrossFade.scoreCandidates(truncated, incomingTag, nonSilentSeconds, true, useCore27);
                 if (FallbackPlaybackFixture.ALL_STYLES) {
                     var policyCandidates = new ArrayList<TahoePolicySelector.Candidate<PolicyPayload>>();
                     if (truncated != null) for (var score : scores)
@@ -5432,19 +6238,28 @@ public final class TransitionDiagnostics extends XposedModule {
                         }
                     }
                 }
+            } else if (FallbackPlaybackFixture.ALL_STYLES && leadMap != null && leadTempo != null) {
+                // C26-10: when follow track has no sections, conclude Smart with empty candidates
+                // instead of leaving the policy ledger pending forever.
+                emit("tahoe-smart-provider" + pair
+                        + " leadKnown=true outgoingTrend=" + outgoingTrend
+                        + " incomingTrend=false complete=true reason=follow-sections-empty");
+                publishPolicyCandidates(placement, TahoePolicySelector.Algorithm.SMART, true, List.of());
             }
         }
         var regions = TahoeDuration.deadAirRegions(leadMap, leadMs, followMap, followMs);
         if (FallbackPlaybackFixture.ALL_STYLES) {
             // Same natural late-to-early diagnostic context as Smart above;
             // this is raw candidate scoring, not resolved algorithm admission.
+            boolean useCore27DeadAir = settings != null && settings.isCore27();
             List<TahoePolicySelector.Candidate<PolicyPayload>> candidates = regions == null ? List.of()
                     : List.of(new TahoePolicySelector.Candidate<>(TahoePolicySelector.Algorithm.DEAD_AIR, 0,
                             TahoeLowerPolicyScore.score(TahoePolicySelector.Algorithm.DEAD_AIR,
-                                    regions.leadEnd() - regions.followEnd(), true),
+                                    regions.leadEnd() - regions.followEnd(), true, useCore27DeadAir),
                             new DeadAirPolicyPayload(leadId, followId, regions)));
+            // C26-09: Dead-Air only requires lead loudness; missing follow loudness defaults to 0.0s.
             publishPolicyCandidates(placement, TahoePolicySelector.Algorithm.DEAD_AIR,
-                    leadMap != null && followMap != null, candidates);
+                    leadMap != null, candidates);
         }
         String inputs = " leadCatalogMs=" + leadMs + " followCatalogMs=" + followMs
                 + " leadSamples=" + (leadMap == null ? 0 : leadLoudness.length)
@@ -5564,7 +6379,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     float followLocalSeconds = (Float) begin.invoke(follow) - (Float) chain.getArg(3);
                     Object followAnalysis = getAnalysis.invoke(chain.getThisObject(), chain.getArg(6));
                     String analysisId = followAnalysis == null ? null : (String) getId.invoke(followAnalysis);
-                    List<TahoeVocalInterval> vocals = analysisId == null ? null : vocalsByAnalysisId.get(analysisId);
+                    List<TahoeVocalInterval> vocals = vocalsFor(analysisId);
                     Object loudnessCurveValue = followAnalysis == null ? null : getLoudness.invoke(followAnalysis);
                     var loudness = loudnessCurveValue == null ? null
                             : (Float[]) getLoudnessValues.invoke(loudnessCurveValue);
@@ -5573,7 +6388,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     emitRecipeVocalFactor(followLocalSeconds, vocals, beatTimes);
                     Object leadAnalysis = getAnalysis.invoke(chain.getThisObject(), chain.getArg(5));
                     String leadAnalysisId = leadAnalysis == null ? null : (String) getId.invoke(leadAnalysis);
-                    var leadVocals = leadAnalysisId == null ? null : vocalsByAnalysisId.get(leadAnalysisId);
+                    var leadVocals = vocalsFor(leadAnalysisId);
                     TahoeMusicalInput leadMusic = null, followMusic = null;
                     if (FallbackPlaybackFixture.ALL_STYLES) {
                         try {
@@ -5634,6 +6449,57 @@ public final class TransitionDiagnostics extends XposedModule {
      *  that case the mirrored probe never sees the song and the module cannot
      *  plan. Fetch the flexml payload ourselves through the captured HTTP
      *  stack; the response path caches the tempo and resumes the pair. */
+    /** When {@code spatialOffsets} arrives asynchronously after a provisional plan
+     *  was already frozen, reset the publication gate (if not yet armed) so the
+     *  pair re-freezes with exact spatial alignment or complexity downgrade. */
+    private void reevaluateSpatialOnMetaArrival(String catalogId) {
+        if (catalogId == null) return;
+        java.util.List<PlacementRequest> targets = new java.util.ArrayList<>();
+        synchronized (latestPlacements) {
+            for (PlacementRequest req : latestPlacements.values()) {
+                if (req == null) continue;
+                String leadId = null, followId = null;
+                try { leadId = reflectString(req.leadItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+                try { followId = reflectString(req.followItem(), "getSubscriptionStoreId"); } catch (ReflectiveOperationException ignored) {}
+                if (catalogId.equals(leadId) || catalogId.equals(followId)) {
+                    Object control = req.control();
+                    boolean leadSpatial = isSpatialHolder(control, req.leadHolder());
+                    boolean followSpatial = isSpatialHolder(control, req.followHolder());
+                    if (!leadSpatial && !followSpatial) continue;
+                    boolean armed;
+                    synchronized (armedTransitions) {
+                        armed = armedTransitions.get(control) == req.followHolder();
+                    }
+                    if (!armed) {
+                        if (activePlanPlacement == req
+                                || (activePlanPlacement != null && activePlanPlacement.control() == control)) {
+                            activePlanPlacement = null;
+                            activePlanAlgorithm = null;
+                            frozenPlan = null;
+                            beatMatchedPlan = null;
+                            sampledBeatMatchedPlan = null;
+                            policyBeatPublication = null;
+                            policyEmptyPublication = null;
+                        }
+                        allStylePublications.put(control, new TahoePolicyPublication<>(req));
+                        clearNativeWindowInHost(control);
+                        synchronized (smartRequests) {
+                            var prior = smartRequests.get(control);
+                            if (prior != null && prior.candidate() != null) {
+                                smartRequests.put(control, prior.withoutCandidate());
+                            }
+                        }
+                        targets.add(req);
+                    }
+                }
+            }
+        }
+        for (PlacementRequest target : targets) {
+            disarmPreArmedOutgoingLane(target.control(), target.leadHolder());
+            reconsiderPolicyLateInput(target);
+        }
+    }
+
     private void ensureFlexTempo(String storeId, String role, int item) {
         if (storeId == null || !storeId.matches("[0-9]{1,20}")) return;
         // Load persistent local data immediately so offline playback works with zero wait,
@@ -5641,6 +6507,7 @@ public final class TransitionDiagnostics extends XposedModule {
         if (flexTempoBySong.get(storeId) == null) {
             loadFlexLocalDataIfPresent(storeId);
         }
+        ensureSpatialMetaById(storeId);
         if (flexOnlineRefreshed.contains(storeId)) return;
         var fetch = flexAnalysisFetch;
         if (fetch == null) return;
@@ -5668,14 +6535,13 @@ public final class TransitionDiagnostics extends XposedModule {
             String followStoreId = (String) pairGetStoreId.invoke(followItem);
             Object leadAnalysis = pairGetAnalysis.invoke(control, leadItem);
             String leadAnalysisId = leadAnalysis == null ? null : (String) pairGetId.invoke(leadAnalysis);
-            List<TahoeVocalInterval> leadVocals = leadAnalysisId == null ? null
-                    : vocalsByAnalysisId.get(leadAnalysisId);
+            List<TahoeVocalInterval> leadVocals = vocalsFor(leadAnalysisId);
             Object leadGrid = leadAnalysis == null ? null : pairGetBeats.invoke(leadAnalysis);
             Long leadMs = catalogDuration(leadId, leadStoreId);
             Long followMs = catalogDuration(followId, followStoreId);
             Object followAnalysis = pairGetAnalysis.invoke(control, followItem);
             String analysisId = followAnalysis == null ? null : (String) pairGetId.invoke(followAnalysis);
-            List<TahoeVocalInterval> vocals = analysisId == null ? null : vocalsByAnalysisId.get(analysisId);
+            List<TahoeVocalInterval> vocals = vocalsFor(analysisId);
             Object grid = followAnalysis == null ? null : pairGetBeats.invoke(followAnalysis);
             FlexTempo leadTempo = tempoFor(leadStoreId);
             FlexTempo followTempo = tempoFor(followStoreId);
@@ -6446,11 +7312,12 @@ public final class TransitionDiagnostics extends XposedModule {
 
     private FeatureSwitches featureSwitches() {
         var snapshot = settings;
+        boolean am = isAutoMixEffectivelyEnabled(snapshot);
         if (snapshot == null) {
-            return new FeatureSwitches(true, false, false,
+            return new FeatureSwitches(am, false, false,
                     FeatureSwitches.RATE_AUTO, FeatureSwitches.DEFAULT_EXCLUSIVE_RATE, "auto");
         }
-        return new FeatureSwitches(snapshot.autoMix(), snapshot.hqResample(), snapshot.exclusive(),
+        return new FeatureSwitches(am, snapshot.hqResample(), snapshot.exclusive(),
                 snapshot.presetRate(), snapshot.resolveExclusiveRate(), snapshot.outputBits());
     }
 
@@ -6519,6 +7386,18 @@ public final class TransitionDiagnostics extends XposedModule {
         try {
             Class<?> sinkClass = loader.loadClass("com.google.android.exoplayer2.audio.DefaultAudioSink");
             Class<?> listenerClass = loader.loadClass("com.google.android.exoplayer2.audio.AudioSink$Listener");
+            Class<?> mcRendererClass = null;
+            Class<?> mcSinkListenerClass = null;
+            java.lang.reflect.Field mcListenerOuterField = null;
+            try {
+                mcRendererClass = loader.loadClass("com.google.android.exoplayer2.audio.MediaCodecAudioRenderer");
+                mcSinkListenerClass = loader.loadClass("com.google.android.exoplayer2.audio.MediaCodecAudioRenderer$AudioSinkListener");
+                mcListenerOuterField = mcSinkListenerClass.getDeclaredField("this$0");
+                mcListenerOuterField.setAccessible(true);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+            final Class<?> finalMcRenderer = mcRendererClass;
+            final Class<?> finalMcSinkListener = mcSinkListenerClass;
+            final java.lang.reflect.Field finalMcOuter = mcListenerOuterField;
             java.lang.reflect.Field toInt = sinkClass.getDeclaredField("toIntPcmAvailableAudioProcessors");
             java.lang.reflect.Field toFloat = sinkClass.getDeclaredField("toFloatPcmAvailableAudioProcessors");
             java.lang.reflect.Field chainField = sinkClass.getDeclaredField("audioProcessorChain");
@@ -6528,7 +7407,20 @@ public final class TransitionDiagnostics extends XposedModule {
             Method setListener = sinkClass.getMethod("setListener", listenerClass);
             hook(setListener).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object renderer = chain.getArg(0);
+                if (finalMcSinkListener != null && finalMcOuter != null
+                        && finalMcSinkListener.isInstance(renderer)) {
+                    renderer = finalMcOuter.get(renderer);
+                }
                 TahoeAudioProcessor processor = TahoeAudioProcessor.forOwner(renderer);
+                if (processor == null && PROCESSOR_INJECTION_ENABLED
+                        && finalMcRenderer != null && finalMcRenderer.isInstance(renderer)) {
+                    processor = TahoeAudioProcessor.create(loader, processorInterface);
+                    if (processor != null) {
+                        TahoeAudioProcessor.bindOwner(renderer, processor);
+                        emit("tahoe-processor-created target=0 resample=false serial=" + processor.serial()
+                                + " kind=media-codec-audio");
+                    }
+                }
                 if (processor == null) return chain.proceed();
                 var sink = chain.getThisObject();
                 SINK_PROCESSORS.put(sink, processor);
@@ -6922,9 +7814,10 @@ public final class TransitionDiagnostics extends XposedModule {
                 + " renegotiate=" + (rate > 0 && rate != previous ? "next-configure" : "unchanged"));
     }
 
-    private static ModuleSettings.Snapshot clampExclusiveToDac(
+    private ModuleSettings.Snapshot clampExclusiveToDac(
             android.content.Context context, ModuleSettings.Snapshot snapshot) {
         if (snapshot == null || !snapshot.exclusive()) return snapshot;
+        if (dolbyAtmosEnabled) return snapshot.withExclusive(false);
         String dac = ModuleSettings.detectExternalDac(context);
         return dac != null ? snapshot : snapshot.withExclusive(false);
     }
@@ -7016,7 +7909,7 @@ public final class TransitionDiagnostics extends XposedModule {
         try {
             String dac = ModuleSettings.detectExternalDac(context);
             ModuleSettings.Snapshot current = this.settings;
-            boolean exActive = current != null && current.exclusive() && dac != null;
+            boolean exActive = current != null && current.exclusive() && dac != null && !dolbyAtmosEnabled;
             boolean usbGranted = false;
             android.hardware.usb.UsbDevice usbDev = ModuleSettings.findUsbAudioDevice(context);
             if (usbDev != null) {
@@ -7024,9 +7917,10 @@ public final class TransitionDiagnostics extends XposedModule {
                         android.content.Context.USB_SERVICE);
                 if (usbMgr != null) usbGranted = usbMgr.hasPermission(usbDev);
             }
+            boolean effectiveAutoMix = isAutoMixEffectivelyEnabled(current);
             boolean effectiveHq = current != null
-                    && (current.hqResample() || (exActive && (current.autoMix() || nativeCrossFadeEnabled)));
-            boolean anyTransitionOn = (current != null && current.autoMix()) || nativeCrossFadeEnabled;
+                    && (current.hqResample() || (exActive && (effectiveAutoMix || nativeCrossFadeEnabled)));
+            boolean anyTransitionOn = effectiveAutoMix || nativeCrossFadeEnabled;
             boolean bpDirect = exclusiveOutput.isTrueBitPerfectDirect(effectiveHq, anyTransitionOn);
             var reply = new android.content.Intent(ModuleSettings.ACTION_STATUS_REPLY)
                     .setPackage("dev.amautomix.experimental");
@@ -7039,6 +7933,8 @@ public final class TransitionDiagnostics extends XposedModule {
             reply.putExtra(ModuleSettings.EXTRA_DAC_NAME, dac != null ? dac : "");
             reply.putExtra(ModuleSettings.EXTRA_CORE_VERSION, FallbackPlaybackFixture.MODULE_VERSION);
             reply.putExtra(ModuleSettings.EXTRA_NATIVE_CROSSFADE_ON, nativeCrossFadeEnabled);
+            reply.putExtra(ModuleSettings.EXTRA_HIRES_LOSSLESS_ON, hiResLosslessEnabled);
+            reply.putExtra(ModuleSettings.EXTRA_DOLBY_ATMOS_ON, dolbyAtmosEnabled);
             reply.putExtra(ModuleSettings.EXTRA_VOL_MODE, exclusiveOutput.currentDacVolumeMode());
             reply.putExtra(ModuleSettings.EXTRA_VOL_PERCENT, exclusiveOutput.currentDacVolumePercent());
             reply.putExtra(ModuleSettings.EXTRA_HW_VOL_ACTIVE, exclusiveOutput.isHardwareVolumeActive());
@@ -7102,7 +7998,6 @@ public final class TransitionDiagnostics extends XposedModule {
                     + " follow=" + followItemId);
             return;
         }
-        TahoeAudioProcessor.resetSmartReverbEvidence();
         if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && "frozen".equals(planSource)) {
             TahoeBeatMatchedPlan target = beatMatchedPlan;
@@ -7131,7 +8026,7 @@ public final class TransitionDiagnostics extends XposedModule {
             }
             Object leadRenderer = renderers[leadIndex];
             Object followRenderer = renderers[followIndex];
-            Object leadSink = audioSinkField.get(leadRenderer);
+            Object leadSink = audioSinkOf(leadRenderer);
             if (leadSink == null) {
                 emit("tahoe-lane-arm-skip reason=no-lead-sink");
                 return;
@@ -7168,13 +8063,13 @@ public final class TransitionDiagnostics extends XposedModule {
             }
             try {
                 if (lead != null) {
-                    Object sink = audioSinkField.get(leadRenderer);
+                    Object sink = audioSinkOf(leadRenderer);
                     if (sink != null) SINK_PROCESSORS.put(sink, lead);
                     AudioTrack track = sink == null ? null : (AudioTrack) trackField.get(sink);
                     if (track != null) TRACK_PROCESSORS.put(track, lead);
                 }
                 if (follow != null) {
-                    Object sink = audioSinkField.get(followRenderer);
+                    Object sink = audioSinkOf(followRenderer);
                     if (sink != null) SINK_PROCESSORS.put(sink, follow);
                     AudioTrack track = sink == null ? null : (AudioTrack) trackField.get(sink);
                     if (track != null) TRACK_PROCESSORS.put(track, follow);
@@ -7215,7 +8110,11 @@ public final class TransitionDiagnostics extends XposedModule {
                 }
             }
             if (follow != null) {
-                boolean exActive = exclusiveOutput.isBitPerfectActive();
+                boolean exActive = exclusiveOutput.isBitPerfectActive()
+                        && follow.channels() <= 2
+                        && (lead == null || lead.channels() <= 2)
+                        && !isSpatialHolder(control, incoming)
+                        && !isSpatialHolder(control, outgoing);
                 follow.setExclusiveManagedAlignment(exActive);
                 follow.setExclusivePrerollSink(exActive
                         ? exclusiveOutput::updateArmedFollowPrerollFrames
@@ -7264,8 +8163,12 @@ public final class TransitionDiagnostics extends XposedModule {
                             ? Math.round(plan.offset() * leadTrackRate) : 0L;
                     leadStartFrame += planOffsetFrames;
                     leadOffsetFrames = leadStartFrame - anchor;
-                    follow.setLeadTrackAnchor(leadTrack, leadStartFrame, leadTrackRate);
-                    exclusiveOutput.onTransitionArmed(leadTrack, leadOffsetFrames, 0);
+                    if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED) {
+                        follow.setLeadTrackAnchor(leadTrack, leadStartFrame, leadTrackRate);
+                    }
+                    if (exActive) {
+                        exclusiveOutput.onTransitionArmed(leadTrack, leadOffsetFrames, 0);
+                    }
                     emit("tahoe-lead-anchor anchor=" + anchor
                             + " leadNowSong=" + String.format(java.util.Locale.US, "%.3f", leadNowSong)
                             + " pendingMs=" + Math.round(pendingSec * 1000.0)
@@ -7400,7 +8303,7 @@ public final class TransitionDiagnostics extends XposedModule {
         if (plan.algorithm() != TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && plan.algorithm() != TahoePolicySelector.Algorithm.SMART) return;
         ModuleSettings.Snapshot snap = settings;
-        if (snap != null && !snap.autoMix()) return;
+        if (!isAutoMixEffectivelyEnabled(snap)) return;
         Object control = placement.control();
         Object outgoing = placement.leadHolder();
         java.lang.reflect.Field rField = cachedRenderersField;
@@ -7415,7 +8318,7 @@ public final class TransitionDiagnostics extends XposedModule {
             int leadIndex = (Integer) rIdx.invoke(outgoing);
             if (leadIndex < 0 || leadIndex >= renderers.length) return;
             Object leadRenderer = renderers[leadIndex];
-            Object leadSink = sinkField.get(leadRenderer);
+            Object leadSink = audioSinkOf(leadRenderer);
             if (leadSink == null) return;
             AudioTrack leadTrack = (AudioTrack) trkField.get(leadSink);
             if (leadTrack != null && leadTrack.isOffloadedPlayback()) return;
@@ -7437,6 +8340,28 @@ public final class TransitionDiagnostics extends XposedModule {
         }
     }
 
+    private void disarmPreArmedOutgoingLane(Object control, Object outgoing) {
+        if (control == null || outgoing == null) return;
+        java.lang.reflect.Field rField = cachedRenderersField;
+        Method rIdx = cachedRendererIndex;
+        if (rField == null || rIdx == null) return;
+        try {
+            Object[] renderers = (Object[]) rField.get(control);
+            if (renderers == null) return;
+            int leadIndex = (Integer) rIdx.invoke(outgoing);
+            if (leadIndex < 0 || leadIndex >= renderers.length) return;
+            TahoeAudioProcessor lead = TahoeAudioProcessor.forOwner(renderers[leadIndex]);
+            if (lead == null) return;
+            LaneArm existing = armedLanes.get(lead);
+            if (existing != null && existing.lane() == 0 && existing.holder() == outgoing) {
+                armedLanes.remove(lead, existing);
+                pendingLaneArms.remove(lead);
+                lead.clearEffectsForArm(0);
+                lead.clearTimeline();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     /** Arms a configured processor during transition attach or a later configure callback. */
     private void armLane(TahoeAudioProcessor processor, TahoeTransitionPlan plan, int lane,
                          long rendererOffsetUs, Object holder, NativeWindow window, String source) {
@@ -7452,8 +8377,9 @@ public final class TransitionDiagnostics extends XposedModule {
         boolean preRolled = lane == 1 && !plan.incomingRates().isEmpty()
                 && preRollIncoming(holder, rate, songStart, rendererOffsetUs, source);
         processor.setRendererOffset(rendererOffsetUs);
-        processor.setLane(lane);
         processor.clearEffectsForArm(lane);
+        processor.clearTimeline();
+        processor.setLane(lane);
         processor.setPreRollApplied(preRolled);
         processor.setRatePlan(TahoeBeatRatePlan.of(
                 lane == 0 ? plan.outgoingRates() : plan.incomingRates()));
@@ -7488,7 +8414,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     Math.max(0.0, (outgoingEnd - outgoingStart) * 0.5));
             long probeFrame = Math.round(probeSong * rate);
             try {
-                processor.setSmartEffect(new TahoeSmartPcm(plan.style(), rate,
+                processor.setSmartEffect(new TahoeSmartPcm(plan.style(), rate, processor.channels(),
                                 outgoingStart, outgoingEnd,
                                 plan.regions().incomingStart(), plan.regions().incomingEnd()),
                         probeFrame);

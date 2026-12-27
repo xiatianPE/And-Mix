@@ -12,6 +12,7 @@ import android.media.AudioFormat;
 final class TahoeAudioQuality {
     static final int MIN_RATE = 8_000;
     static final int MAX_RATE = 192_000;
+    static final int MAX_CHANNELS = 12;
     /** ExoPlayer C.ENCODING_PCM_24BIT (not an android.media.AudioFormat value). */
     static final int EXO_PCM_24BIT = 0x20000000;
 
@@ -20,7 +21,7 @@ final class TahoeAudioQuality {
     static boolean dspSupported(int encoding, int sampleRate, int channels) {
         return encoding == AudioFormat.ENCODING_PCM_16BIT
                 && sampleRate >= MIN_RATE && sampleRate <= MAX_RATE
-                && channels >= 1 && channels <= 2;
+                && channels >= 1 && channels <= MAX_CHANNELS;
     }
 
     static String encodingName(int encoding) {
@@ -50,7 +51,7 @@ final class TahoeAudioQuality {
         if (encoding != AudioFormat.ENCODING_PCM_16BIT)
             return "encoding-" + encodingName(encoding);
         if (sampleRate < MIN_RATE || sampleRate > MAX_RATE) return "sample-rate-" + sampleRate;
-        if (channels < 1 || channels > 2) return "channels-" + channels;
+        if (channels < 1 || channels > MAX_CHANNELS) return "channels-" + channels;
         return null;
     }
 }

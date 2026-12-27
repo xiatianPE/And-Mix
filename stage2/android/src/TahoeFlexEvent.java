@@ -56,6 +56,52 @@ record TahoeFlexEvent(double time, int scale, double amplitude) {
         return snapSectionsToPhraseGrid(raw);
     }
 
+    /** 26B131 0x2b5e8c410 (Core 27 only): appends an implied trailing downbeat
+     *  when the last bar has >= 2 beats and the trailing beat count after the
+     *  last downbeat is >= beatsPerBar - 1, provided impliedTime <= songDuration. */
+    static List<TahoeFlexEvent> withImpliedTrailingDownbeat27(
+            List<TahoeFlexEvent> events, double songDuration) {
+        if (events == null || events.size() < 2
+                || !Double.isFinite(songDuration) || songDuration <= 0.0) {
+            return events;
+        }
+        int lastDownbeat = -1;
+        int prevDownbeat = -1;
+        for (int i = events.size() - 1; i >= 0; i--) {
+            if (events.get(i).scale() >= 1) {
+                if (lastDownbeat < 0) lastDownbeat = i;
+                else { prevDownbeat = i; break; }
+            }
+        }
+        if (lastDownbeat < 0 || prevDownbeat < 0) return events;
+        int beatsPerBar = lastDownbeat - prevDownbeat;
+        int trailingBeats = (events.size() - 1) - lastDownbeat;
+        if (beatsPerBar <= 1 || trailingBeats < beatsPerBar - 1) return events;
+        if (trailingBeats > beatsPerBar - 1) {
+            // 26B131 0x2b5e8c410: when trailing beats exceed beatsPerBar - 1,
+            // promote the existing beat at lastDownbeat + beatsPerBar to scale 1.
+            int target = lastDownbeat + beatsPerBar;
+            if (target < events.size() && events.get(target).time() <= songDuration) {
+                var promoted = new ArrayList<TahoeFlexEvent>(events);
+                var existing = promoted.get(target);
+                if (existing.scale() == 0) {
+                    promoted.set(target, new TahoeFlexEvent(existing.time(), 1, existing.amplitude()));
+                    return List.copyOf(promoted);
+                }
+            }
+            return events;
+        }
+        double meanBeat = (events.get(lastDownbeat).time() - events.get(prevDownbeat).time())
+                / (double) beatsPerBar;
+        if (!Double.isFinite(meanBeat) || meanBeat <= 0.0) return events;
+        double impliedTime = events.get(events.size() - 1).time() + meanBeat;
+        if (!(impliedTime <= songDuration)) return events;
+        var extended = new ArrayList<TahoeFlexEvent>(events.size() + 1);
+        extended.addAll(events);
+        extended.add(new TahoeFlexEvent(impliedTime, 1, 0.0));
+        return List.copyOf(extended);
+    }
+
     /** Exact port of 25G83 0x27ecb56d0 / 26B131 0x2b5e8bae8:
      *  1) anchor = firstPhraseDownbeat (bar % 4 of first 4-bar-aligned section pair)
      *  2) phraseGrid = downbeats with bar >= anchor && (bar - anchor) % 4 == 0
@@ -108,9 +154,17 @@ record TahoeFlexEvent(double time, int scale, double amplitude) {
     }
 
     static SongStructure songStructure(List<TahoeFlexEvent> events) {
-        // Tahoe 0x2721a1828 dispatches non-short events to the bar boundary table.
-        // The segment and section loops use long-or-higher and extra-long respectively.
-        return new SongStructure(intervals(events, 1), intervals(events, 2), intervals(events, EXTRA_LONG));
+        // 25G83 0x27ecbc078.c:75-78: SongStructure sections are built from
+        // phrase-grid-snapped section boundaries (downbeats(events)), not raw scale==3.
+        var sections = new ArrayList<SongInterval>();
+        TahoeFlexEvent prevSection = null;
+        for (var db : downbeats(events)) {
+            if (!db.sectionBoundary()) continue;
+            var ev = events.get(db.eventOrdinal());
+            if (prevSection != null) sections.add(new SongInterval(prevSection, ev));
+            prevSection = ev;
+        }
+        return new SongStructure(intervals(events, 1), intervals(events, 2), sections);
     }
 
     private static List<SongInterval> intervals(List<TahoeFlexEvent> events, int minimumScale) {

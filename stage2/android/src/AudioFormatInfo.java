@@ -30,6 +30,10 @@ public record AudioFormatInfo(boolean known, int encoding, int sampleRate, int c
         return channels >= 1 && channels <= 2;
     }
 
+    public boolean supportedChannels() {
+        return channels >= 1 && channels <= TahoeAudioQuality.MAX_CHANNELS;
+    }
+
     public String encodingName() {
         return switch (encoding) {
             case ENCODING_PCM_16BIT -> "pcm16";

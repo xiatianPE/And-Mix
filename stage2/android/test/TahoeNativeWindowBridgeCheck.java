@@ -14,8 +14,10 @@ public final class TahoeNativeWindowBridgeCheck {
         beatEightShiftedIncomingWindow();
         beatEightSongTimeProjection();
         beatTwelveDelayedEntrance();
+        beatTwelveFullWindowReset();
         deadAir();
         fallback();
+        core27Style18NoFakeOutGain();
         System.out.println("PASS: native window bridge windows, unity lanes and Beat/Smart/DeadAir/Fallback gain curves");
     }
 
@@ -42,7 +44,8 @@ public final class TahoeNativeWindowBridgeCheck {
         require(w.inStartUs() == 10_000_000, "smart 44 in start");
         require(w.inDurationUs() == 2_000_000, "smart 44 in duration");
         require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.0) - 0f) < 1e-6, "smart 44 start");
-        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - 0.5f) < 1e-6, "smart 44 mid");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.5) - 0.5f) < 1e-6, "smart 44 quarter sqrt(0.25)");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - (float) Math.sqrt(0.5)) < 1e-6, "smart 44 mid sqrt(0.5)");
         require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 2.0) - 1f) < 1e-6, "smart 44 end");
         require(TahoeNativeWindowBridge.gain(plan, 0, 5.0) == 1f, "smart 44 outgoing unity");
     }
@@ -59,8 +62,10 @@ public final class TahoeNativeWindowBridgeCheck {
                 "smart non-zero offset " + w.secondTrackOffsetUs());
         require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.0) - 0f) < 1e-6,
                 "smart non-zero gain start");
-        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - 0.5f) < 1e-6,
-                "smart non-zero gain mid");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.5) - 0.5f) < 1e-6,
+                "smart non-zero gain quarter sqrt(0.25)");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - (float) Math.sqrt(0.5)) < 1e-6,
+                "smart non-zero gain mid sqrt(0.5)");
         require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 2.0) - 1f) < 1e-6,
                 "smart non-zero gain end");
     }
@@ -211,11 +216,49 @@ public final class TahoeNativeWindowBridgeCheck {
                 "style 12 incoming gain start " + gainWindow.inStartUs());
     }
 
+    private static void beatTwelveFullWindowReset() {
+        var outGain = new TahoeDuration.StyleEightGain(0,
+                List.of(new TahoeDuration.GainRamp(26.6325, 26.9325, 1f, 0f)));
+        var inGain = new TahoeDuration.StyleEightGain(1,
+                List.of(new TahoeDuration.GainRamp(8.9775, 9.3451, 0f, 1f)));
+        var inEffect = new TahoeDuration.StyleEightEffect(1, 0, 0, 15.8575, 16.1575, 0.0, 1.0);
+        var plan26 = new TahoeTransitionPlan(TahoePolicySelector.Algorithm.BEAT_MATCHED, 12, 1, 2,
+                new TahoeTransitionPlan.Regions(130.42, 166.33, 8.53, 37.84),
+                new TahoeTransitionPlan.Endpoints(0, 0, 0),
+                List.of(), List.of(), List.of(outGain, inGain), List.of(inEffect),
+                List.of(), null, null, 130.42, 0);
+        var w26 = TahoeNativeWindowBridge.windowFor(plan26);
+        require(w26.outStartUs() == 157_052_500L, "s12 out start " + w26.outStartUs());
+        require(w26.outDurationUs() == 300_000L, "s12 out duration " + w26.outDurationUs());
+        require(w26.inStartUs() == 130_420_000L, "s12 full in start " + w26.inStartUs());
+        require(w26.inDurationUs() == 35_910_000L, "s12 full in end=166.33s, got dur " + w26.inDurationUs());
+        require(TahoeNativeWindowBridge.gain(plan26, 1, 1.0, false, false, false) == 0f,
+                "s12 pre-ramp host fallback clamps to 0");
+        require(TahoeNativeWindowBridge.gain(plan26, 1, 12.0, false, false, false) == 1f,
+                "s12 post-ramp host fallback clamps to 1");
+        require(TahoeNativeWindowBridge.gain(plan26, 1, 1.0, false, false, true) == 1f,
+                "s12 DSP gain armed stays unity");
+
+        var plan27 = new TahoeTransitionPlan(TahoePolicySelector.Algorithm.BEAT_MATCHED, 12, 1, 2,
+                new TahoeTransitionPlan.Regions(130.42, 166.33, 8.53, 37.84),
+                new TahoeTransitionPlan.Endpoints(0, 0, 0),
+                List.of(), List.of(), List.of(outGain, inGain), List.of(),
+                List.of(), null, null, 130.42, 0,
+                new TahoeTransitionPlan.DspRecipe27(List.of(), List.of()));
+        var w27 = TahoeNativeWindowBridge.windowFor(plan27);
+        require(w27.inStartUs() == 130_420_000L && w27.inDurationUs() == 35_910_000L,
+                "s12 Core 27 full window must not truncate to 0.75: " + w27.inDurationUs());
+        require(TahoeNativeWindowBridge.gain(plan27, 1, 1.0, false, false, false) == 0f,
+                "s12 Core 27 unarmed fallback clamps to 0");
+        require(TahoeNativeWindowBridge.gain(plan27, 1, 1.0, false, true, false) == 1f,
+                "s12 Core 27 armed stays unity");
+    }
+
     private static void deadAir() {
         var out = new TahoeDuration.StyleEightGain(0,
-                List.of(new TahoeDuration.GainRamp(1.2, 1.5, 1f, 0f)));
+                List.of(new TahoeDuration.GainRamp(1.2, 1.5, 1f, 0f, 0)));
         var in = new TahoeDuration.StyleEightGain(1,
-                List.of(new TahoeDuration.GainRamp(0.0, 0.3, 1f, 1f)));
+                List.of(new TahoeDuration.GainRamp(0.0, 0.3, 1f, 1f, 128)));
         var plan = planRanges(TahoePolicySelector.Algorithm.DEAD_AIR, 0,
                 184.0, 185.5, 0.0, 1.5, List.of(out, in));
         var w = TahoeNativeWindowBridge.windowFor(plan);
@@ -225,7 +268,8 @@ public final class TahoeNativeWindowBridgeCheck {
         require(w.inStartUs() == 184_000_000, "deadAir in start " + w.inStartUs());
         require(w.inDurationUs() == 300_000, "deadAir in duration " + w.inDurationUs());
         require(w.secondTrackOffsetUs() == 184_000_000, "deadAir offset " + w.secondTrackOffsetUs());
-        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 1.35) - 0.5f) < 1e-6, "deadAir out mid");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 1.35) - (float) Math.sqrt(0.5)) < 1e-6, "deadAir out mid ease-in-0.5");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 1.425) - 0.5f) < 1e-6, "deadAir out 3/4 ease-in-0.5");
         require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.15) - 1.0f) < 1e-6, "deadAir in unity");
     }
 
@@ -239,9 +283,30 @@ public final class TahoeNativeWindowBridgeCheck {
         require(w.inStartUs() == 183_500_000, "fallback in start " + w.inStartUs());
         require(w.inDurationUs() == 2_000_000, "fallback in duration " + w.inDurationUs());
         require(w.secondTrackOffsetUs() == 183_500_000, "fallback offset " + w.secondTrackOffsetUs());
-        float expectedMid = (float) Math.cos(Math.PI * 0.25);
-        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 1.0) - expectedMid) < 1e-5, "fallback out mid");
-        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - expectedMid) < 1e-5, "fallback in mid");
+        float expectedMid = (float) Math.sqrt(0.5);
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 1.0) - expectedMid) < 1e-5, "fallback out mid sqrt(0.5)");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 1.0) - expectedMid) < 1e-5, "fallback in mid sqrt(0.5)");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 0, 0.5) - (float) Math.sqrt(0.75)) < 1e-5, "fallback out 1/4 sqrt(0.75)");
+        require(Math.abs(TahoeNativeWindowBridge.gain(plan, 1, 0.5) - 0.5f) < 1e-5, "fallback in 1/4 sqrt(0.25)");
+    }
+
+    private static void core27Style18NoFakeOutGain() {
+        var style18 = TahoeStyleCatalog27.byId(18);
+        var outRamps = TahoeStyleCatalog27.resolveLaneRamps(style18, true, 100.0, 108.0, 120.0, 0.5);
+        var inRamps = TahoeStyleCatalog27.resolveLaneRamps(style18, false, 10.0, 18.0, 120.0, 0.5);
+        var outLane = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(100.0, 108.0, 0.0, 8.0, 0.0, 8.0)));
+        var inLane = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(10.0, 18.0, 0.0, 8.0, 0.0, 8.0)));
+        var outCand = new TahoeDuration.Candidate(0, 100.0, 0, 16, 108.0, 4);
+        var inCand = new TahoeDuration.Candidate(0, 10.0, 0, 16, 18.0, 4);
+        var res = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 18, 80.0,
+                new TahoeBeatCandidate(0, 0, 1, outCand, inCand, inCand),
+                outRamps, inRamps, new TahoeDuration.ScheduleProbe(0, outLane, inLane));
+        var beat = TahoeDuration.preparedBeatPlan27(res, 1, 2);
+        require(beat != null, "preparedBeatPlan27 style 18");
+        boolean hasOutGain = beat.gains().stream().anyMatch(g -> g.lane() == 0);
+        require(!hasOutGain, "Style 18 has no out_gain ramp; must not synthesize fake Core 26 300ms fade");
     }
 
     private static TahoeTransitionPlan planRanges(TahoePolicySelector.Algorithm algorithm, int style,

@@ -183,11 +183,14 @@ final class TahoeStyleCatalog27 {
         }
         var out = new ArrayList<ResolvedRamp>();
         for (var ins : style.lane(isOutgoing)) {
-            double pStart = ins.placement().resolveStart(regionStartSec, regionEndSec);
-            double pEnd = ins.placement().resolveEnd(regionStartSec, regionEndSec);
+            // C27-17: clamp placement to [regionStartSec, regionEndSec] and automation to [pStart, pEnd].
+            double pStart = clampSec(ins.placement().resolveStart(regionStartSec, regionEndSec),
+                    regionStartSec, regionEndSec);
+            double pEnd = clampSec(ins.placement().resolveEnd(regionStartSec, regionEndSec),
+                    pStart, regionEndSec);
             for (var auto : ins.automations()) {
-                double aStart = auto.startTime().resolve(pStart, pEnd);
-                double aEnd = auto.endTime().resolve(pStart, pEnd);
+                double aStart = clampSec(auto.startTime().resolve(pStart, pEnd), pStart, pEnd);
+                double aEnd = clampSec(auto.endTime().resolve(pStart, pEnd), pStart, pEnd);
                 if (aEnd < aStart) {
                     double mid = aStart + (aEnd - aStart) * 0.5;
                     aStart = mid;
@@ -200,6 +203,11 @@ final class TahoeStyleCatalog27 {
             }
         }
         return out;
+    }
+
+    private static double clampSec(double v, double lo, double hi) {
+        if (!Double.isFinite(v)) return lo;
+        return Math.max(lo, Math.min(hi, v));
     }
 
     /**

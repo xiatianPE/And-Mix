@@ -180,6 +180,7 @@ typedef struct {
 
     volatile int stop;
     volatile int fatal_error;
+    int consecutive_err_urbs;
     int64_t played_frames;
 
     /* Low-latency URB-boundary digital volume (applied right before USB submit).
@@ -463,10 +464,26 @@ static void *iso_thread_main(void *arg) {
                 active_urbs++;
             }
         } else {
-            if (slot->audio_frames > 0) {
-                pthread_mutex_lock(&s->mu);
-                s->played_frames += slot->audio_frames;
-                pthread_mutex_unlock(&s->mu);
+            int urb_failed = (reaped->status != 0)
+                    || (reaped->number_of_packets > 0
+                        && reaped->error_count >= reaped->number_of_packets);
+            if (urb_failed) {
+                s->consecutive_err_urbs++;
+                if (s->consecutive_err_urbs >= NUM_OUT_URBS * 2) {
+                    int err_code = reaped->status != 0
+                            ? (reaped->status < 0 ? -reaped->status : reaped->status)
+                            : EIO;
+                    s->fatal_error = err_code;
+                    s->stop = 1;
+                    break;
+                }
+            } else {
+                s->consecutive_err_urbs = 0;
+                if (slot->audio_frames > 0) {
+                    pthread_mutex_lock(&s->mu);
+                    s->played_frames += slot->audio_frames;
+                    pthread_mutex_unlock(&s->mu);
+                }
             }
             fill_out_urb(s, slot);
             int err = submit_urb(s, slot);

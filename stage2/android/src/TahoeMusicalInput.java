@@ -37,6 +37,29 @@ record TahoeMusicalInput(int tonality, Double melodicness,
         return TahoeClassificationOverlap.styleNineEligibility(relationship, melodicness, incoming.melodicness);
     }
 
+    /** 26B131 0x2b5eb1d28 (Style 9): absent tonality returns false immediately
+     *  without melodicness waiver; when both present, accepts rel != 3 or
+     *  insignificant melodicness (< 0.25 || > 1.0). */
+    boolean eligibleStyle9_27(TahoeMusicalInput incoming) {
+        if (incoming == null || (tonality >>> 8) == 3 || (incoming.tonality >>> 8) == 3) {
+            return false;
+        }
+        int relationship = TahoeTonality.relationship(tonality, incoming.tonality);
+        return TahoeClassificationOverlap.styleNineEligibility(relationship, melodicness, incoming.melodicness);
+    }
+
+    /** 26B131 0x2b5eacac0 (Style 17): absent tonality returns false immediately
+     *  without melodicness waiver; when both present, requires identical tonality
+     *  (rel == 0) or insignificant melodicness (< 0.25 || > 1.0). */
+    boolean eligibleStyle17_27(TahoeMusicalInput incoming) {
+        if (incoming == null || (tonality >>> 8) == 3 || (incoming.tonality >>> 8) == 3) {
+            return false;
+        }
+        int relationship = TahoeTonality.relationship(tonality, incoming.tonality);
+        return relationship == 0
+                || TahoeClassificationOverlap.styleNineEligibility(3, melodicness, incoming.melodicness);
+    }
+
     private record Scalar(boolean known, Double value) {}
 
     /** AudioAnalysis.getKey().getMain(), getMelodicness(), getAcousticness()

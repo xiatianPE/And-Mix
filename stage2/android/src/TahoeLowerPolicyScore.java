@@ -5,8 +5,14 @@ package dev.amautomix.diagnostics;
 final class TahoeLowerPolicyScore {
     static double score(TahoePolicySelector.Algorithm algorithm, double endpointDifference,
                         boolean lateToEarly) {
+        return score(algorithm, endpointDifference, lateToEarly, false);
+    }
+
+    /** 25G83: Dead-Air=2.0, Fallback=1.0; 26B131: Dead-Air=1.0, Fallback=1.0. */
+    static double score(TahoePolicySelector.Algorithm algorithm, double endpointDifference,
+                        boolean lateToEarly, boolean core27) {
         double base = switch (algorithm) {
-            case DEAD_AIR -> 2.0;
+            case DEAD_AIR -> core27 ? 1.0 : 2.0;
             case FALLBACK -> 1.0;
             default -> throw new IllegalArgumentException("Not a lower policy");
         };

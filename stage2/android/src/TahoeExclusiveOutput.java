@@ -1115,6 +1115,23 @@ public final class TahoeExclusiveOutput {
                 long hwDelta = Math.max(0L, uacPlayed - lane.uacBasePlayed);
                 long minFloor = Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 20L));
                 lane.headFrames = Math.min(lane.writtenFrames, Math.max(lane.headFrames, Math.max(hwDelta, minFloor)));
+            } else if (lane.playing && lane.headFrames < lane.writtenFrames && rate > 0) {
+                // Retired/demoted outgoing lane that stopped writing at EOF after the incoming
+                // lane promoted to primary: continue draining its virtual head to writtenFrames
+                // so ExoPlayer DefaultAudioSink.isEnded() becomes true and PlayerAudioFadeControl
+                // completes fadePhase instead of deadlocking in CROSSFADING.
+                long advanced = lane.headFrames;
+                if (uacPlayed >= 0L && lane.uacBaseValid) {
+                    advanced = Math.max(advanced, Math.max(0L, uacPlayed - lane.uacBasePlayed));
+                }
+                if (lane.lastWriteNs > 0L) {
+                    long elapsedNs = Math.max(0L, System.nanoTime() - lane.lastWriteNs);
+                    long elapsedFrames = (elapsedNs * rate) / 1_000_000_000L;
+                    if (elapsedFrames > 0L) {
+                        advanced = Math.max(advanced, lane.headFrames + elapsedFrames);
+                    }
+                }
+                lane.headFrames = Math.min(lane.writtenFrames, advanced);
             }
             return (int) ((lane.baseHeadOffset + lane.headFrames) & 0xFFFFFFFFL);
         }
@@ -1189,8 +1206,11 @@ public final class TahoeExclusiveOutput {
 
             if (primaryHostTrack == null || !hostLanes.containsKey(primaryHostTrack)
                     || (primaryHostTrack != hostTrack && !isLaneRecentlyActiveLocked(primaryHostTrack))) {
-                primaryHostTrack = hostTrack;
-                if (secondaryHostTrack == hostTrack) secondaryHostTrack = null;
+                if (secondaryHostTrack == hostTrack) {
+                    promoteSecondaryToPrimaryLocked();
+                } else {
+                    primaryHostTrack = hostTrack;
+                }
             }
             isPrimary = (hostTrack == primaryHostTrack);
             if (!isPrimary) {
@@ -1443,8 +1463,16 @@ public final class TahoeExclusiveOutput {
         primaryHostTrack = promoted;
         hasArmedTransition = false;
         HostLaneState lane = hostLanes.get(promoted);
+        float prevGain = 1.0f;
         if (lane != null) {
-            if (lane.gain > 0.9f) lane.gain = 1.0f;
+            prevGain = lane.gain;
+            // Once promoted to sole primary track after outgoing stop/release,
+            // unconditionally restore unity gain so a missed/early fade-in cannot
+            // leave the entire song muted.
+            lane.gain = 1.0f;
+            if (promoted != null) {
+                lastKnownTrackGains.put(promoted, 1.0f);
+            }
             if (uacOutput.isOpen()) {
                 long uacPlayed = uacOutput.playedFrames();
                 lane.uacBasePlayed = uacPlayed - lane.headFrames;
@@ -1452,6 +1480,9 @@ public final class TahoeExclusiveOutput {
             } else {
                 lane.uacBaseValid = false;
             }
+        }
+        if (prevGain < 0.999f) {
+            emit("tahoe-exclusive-promote restoredGain=1.0 prevGain=" + prevGain);
         }
         mixer.wakeSecondaryWriters();
     }

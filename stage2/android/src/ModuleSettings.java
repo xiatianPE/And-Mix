@@ -49,6 +49,8 @@ public final class ModuleSettings {
     public static final String EXTRA_CORE_VERSION = "core_version";
     public static final String EXTRA_EXCLUSIVE_NOTE = "exclusive_note";
     public static final String EXTRA_NATIVE_CROSSFADE_ON = "native_crossfade_on";
+    public static final String EXTRA_HIRES_LOSSLESS_ON = "hires_lossless_on";
+    public static final String EXTRA_DOLBY_ATMOS_ON = "dolby_atmos_on";
     public static final String EXTRA_VOL_MODE = "exclusive_vol_mode";
     public static final String EXTRA_VOL_PERCENT = "exclusive_vol_percent";
     public static final String EXTRA_HW_VOL_ACTIVE = "exclusive_hw_vol_active";
@@ -161,8 +163,12 @@ public final class ModuleSettings {
          *      * Exclusive + AutoMix OFF: 96 kHz.
          *      * Non-exclusive: follows Android system mix rate. */
         public int resolveHqTargetRate(int systemMixRate) {
+            return resolveHqTargetRate(systemMixRate, autoMix);
+        }
+
+        public int resolveHqTargetRate(int systemMixRate, boolean effectiveAutoMix) {
             if (presetRate > 0) return presetRate;
-            if (exclusive) return autoMix ? RATE_48000 : RATE_96000;
+            if (exclusive) return effectiveAutoMix ? RATE_48000 : RATE_96000;
             return systemMixRate > 0 ? systemMixRate : RATE_48000;
         }
 
