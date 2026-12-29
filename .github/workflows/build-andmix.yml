@@ -35,7 +35,7 @@ jobs:
           packages: platform-tools
 
       - name: Install Android platform
-        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+        run: sdkmanager --channel=1 "platforms;android-37.2" "build-tools;37.0.0"
 
       - name: Download and verify beta47 native runtime libraries
         shell: bash
