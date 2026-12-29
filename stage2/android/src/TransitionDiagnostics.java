@@ -2648,20 +2648,43 @@ public final class TransitionDiagnostics extends XposedModule {
         if (pm.hasSigningCertificate(TARGET, expected, PackageManager.CERT_INPUT_SHA256)) {
             return true;
         }
-        if (!"NPatch".equalsIgnoreCase(getFrameworkName())) {
+        String framework = getFrameworkName();
+        final String originalApkPath;
+        if ("NPatch".equalsIgnoreCase(framework)) {
+            // NPatch exposes the original APK through the code path.
+            originalApkPath = app.getPackageCodePath();
+        } else if ("LSPatch".equalsIgnoreCase(framework)) {
+            // Embedded LSPatch keeps the untouched APK in its private origin cache.
+            // On LSPatch, getPackageResourcePath() resolves to that cached original,
+            // while getPackageCodePath() may still resolve to the re-signed wrapper.
+            originalApkPath = app.getPackageResourcePath();
+        } else {
+            emit("signer-check-failed framework=" + framework + " reason=unsupported-framework");
             return false;
         }
 
-        // NPatch loads the original APK while PackageManager sees the re-signed install.
-        var archive = pm.getPackageArchiveInfo(app.getPackageCodePath(),
+        if (originalApkPath == null || originalApkPath.isEmpty()) {
+            emit("signer-check-failed framework=" + framework + " reason=missing-original-apk-path");
+            return false;
+        }
+        var archive = pm.getPackageArchiveInfo(originalApkPath,
                 PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES);
         if (archive == null || !TARGET.equals(archive.packageName)
                 || version != archive.getLongVersionCode() || archive.signingInfo == null) {
+            emit("signer-check-failed framework=" + framework
+                    + " reason=invalid-original-apk-metadata"
+                    + " archive=" + (archive != null)
+                    + " package=" + (archive == null ? "null" : archive.packageName)
+                    + " archiveVersion=" + (archive == null ? -1 : archive.getLongVersionCode()));
             return false;
         }
         Signature[] signers = archive.signingInfo.getApkContentsSigners();
-        return signers != null && signers.length == 1 && MessageDigest.isEqual(expected,
+        boolean matches = signers != null && signers.length == 1 && MessageDigest.isEqual(expected,
                 MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray()));
+        emit("signer-check framework=" + framework + " source=original-apk"
+                + " version=" + version + " signerCount=" + (signers == null ? -1 : signers.length)
+                + " matches=" + matches);
+        return matches;
     }
 
     private static String firstFrame(Throwable failure) {
