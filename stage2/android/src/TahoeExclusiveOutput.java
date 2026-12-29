@@ -144,6 +144,7 @@ public final class TahoeExclusiveOutput {
     private volatile AudioTrack keepAliveTrack = null;
     private PowerManager.WakeLock uacWakeLock = null;
     private boolean keepAlivePlaying = false;
+    private boolean keepAliveSpeakerPinned = false;
 
     private volatile boolean enabled = false;
     private volatile String preferredBits = "auto";
@@ -1114,7 +1115,10 @@ public final class TahoeExclusiveOutput {
             } else if (hostTrack == primaryHostTrack && uacPlayed >= 0L && lane.uacBaseValid && rate > 0) {
                 long hwDelta = Math.max(0L, uacPlayed - lane.uacBasePlayed);
                 long minFloor = Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 20L));
-                lane.headFrames = Math.min(lane.writtenFrames, Math.max(lane.headFrames, Math.max(hwDelta, minFloor)));
+                long cap = isLaneRecentlyActiveLocked(hostTrack)
+                        ? Math.max(lane.headFrames, Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 100L)))
+                        : lane.writtenFrames;
+                lane.headFrames = Math.min(cap, Math.max(lane.headFrames, Math.max(hwDelta, minFloor)));
             } else if (lane.playing && lane.headFrames < lane.writtenFrames && rate > 0) {
                 // Retired/demoted outgoing lane that stopped writing at EOF after the incoming
                 // lane promoted to primary: continue draining its virtual head to writtenFrames
@@ -1475,7 +1479,11 @@ public final class TahoeExclusiveOutput {
             }
             if (uacOutput.isOpen()) {
                 long uacPlayed = uacOutput.playedFrames();
-                lane.uacBasePlayed = uacPlayed - lane.headFrames;
+                int promoteRate = activeRate > 0 ? activeRate : 48_000;
+                // Offset by ~50 ms of ring buffering so hwDelta trails writtenFrames
+                // smoothly after promotion instead of pinning headFrames == writtenFrames
+                // and triggering 33 Hz AudioTrackPositionTracker underrun storms.
+                lane.uacBasePlayed = uacPlayed - lane.headFrames + (promoteRate / 20L);
                 lane.uacBaseValid = true;
             } else {
                 lane.uacBaseValid = false;
@@ -1513,9 +1521,11 @@ public final class TahoeExclusiveOutput {
             if (uacPlayed >= 0L && lane.uacBaseValid) {
                 long hwDelta = Math.max(0L, uacPlayed - lane.uacBasePlayed);
                 long minFloor = Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 20L));
-                lane.headFrames = Math.min(lane.writtenFrames, Math.max(lane.headFrames, Math.max(hwDelta, minFloor)));
+                long activeCap = Math.max(lane.headFrames, Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 100L)));
+                lane.headFrames = Math.min(activeCap, Math.max(lane.headFrames, Math.max(hwDelta, minFloor)));
             } else {
-                lane.headFrames = Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 25L));
+                lane.headFrames = Math.max(lane.headFrames,
+                        Math.max(0L, lane.writtenFrames - Math.min(lane.writtenFrames, rate / 25L)));
             }
         }
     }
@@ -1832,6 +1842,20 @@ public final class TahoeExclusiveOutput {
      *  threads, 0 acoustic output) keeps Apple Music's UID registered in AudioFlinger
      *  and PlaybackActivityMonitor while actively playing, paired with a PARTIAL_WAKE_LOCK
      *  that is immediately released on pause/stop/exit. */
+    private AudioDeviceInfo findBuiltinSpeakerDevice() {
+        if (audioManager == null) return null;
+        try {
+            AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            if (devices == null) return null;
+            for (AudioDeviceInfo dev : devices) {
+                if (dev != null && dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    return dev;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private void setKeepAlivePlaying(boolean shouldPlay) {
         synchronized (keepAliveLock) {
             if (shouldPlay) {
@@ -1856,9 +1880,16 @@ public final class TahoeExclusiveOutput {
                                 .setTransferMode(AudioTrack.MODE_STATIC)
                                 .build();
                         keepAliveTrack = t;
+                        AudioDeviceInfo speaker = findBuiltinSpeakerDevice();
                         byte[] zeros = new byte[bytes];
                         INTERNAL_HOST_CALL.set(Boolean.TRUE);
                         try {
+                            // Pin the silent keep-alive track to the built-in speaker so
+                            // AudioFlinger never routes it to the USB DAC whose kernel
+                            // snd-usb-audio driver was detached by usbdevfs (which stalls
+                            // the USB MixerThread and lets ColorOS Hans / cgroup freezer
+                            // freeze Apple Music in the background).
+                            keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
                             t.write(zeros, 0, zeros.length);
                             t.setLoopPoints(0, frames, -1);
                             // Non-zero track gain passes OEM volume==0 silent filters while
@@ -1886,7 +1917,8 @@ public final class TahoeExclusiveOutput {
                     }
                 }
                 boolean wlHeld = acquireWakeLockLocked();
-                emit("tahoe-exclusive-keepalive state=playing wakelock=" + wlHeld);
+                emit("tahoe-exclusive-keepalive state=playing wakelock=" + wlHeld
+                        + " speakerPinned=" + keepAliveSpeakerPinned);
             } else {
                 if (keepAliveTrack != null && keepAlivePlaying) {
                     INTERNAL_HOST_CALL.set(Boolean.TRUE);
