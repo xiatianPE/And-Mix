@@ -1,0 +1,84 @@
+name: Build And-Mix APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-andmix.yml"
+      - "stage2/android/**"
+      - "stage2/android-gradle/**"
+      - "stage2/build/**"
+      - "stage2/apple-schedule/**"
+      - "stage2/hq-resample/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform
+        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Download and verify beta47 native runtime libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/And-Mix-0.6.0-beta47.apk"
+          curl --fail --location --retry 4 --retry-delay 2 \
+            "https://github.com/yuanxiaona09/And-Mix/releases/download/v0.6.0-beta47/And-Mix-0.6.0-beta47.apk" \
+            --output "$apk"
+          echo "1f43c387ce7f2f1eafd6e9b2076830dd820685cc179c42ed5a8f797a35f87c76  $apk" | sha256sum --check
+
+          mkdir -p stage2/build/apple-schedule stage2/build/hq-resample
+          unzip -p "$apk" lib/arm64-v8a/libam_apple_schedule.so \
+            > stage2/build/apple-schedule/libam_apple_schedule.so
+          unzip -p "$apk" lib/arm64-v8a/libam_hq_resample.so \
+            > stage2/build/hq-resample/libam_hq_resample.so
+
+          echo "79433619c04d4e82489431a259738a48b860425fa225f67be724cbdbf6f627cb  stage2/build/apple-schedule/libam_apple_schedule.so" | sha256sum --check
+          echo "9b2172e828010e2474be46959949d37b75af3b027d96ab5d7f5f6904213be589  stage2/build/hq-resample/libam_hq_resample.so" | sha256sum --check
+          file stage2/build/apple-schedule/libam_apple_schedule.so stage2/build/hq-resample/libam_hq_resample.so
+
+      - name: Create CI signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage2/build
+          keytool -genkeypair -v \
+            -keystore stage2/build/debug-signing.p12 \
+            -storetype PKCS12 -storepass android \
+            -alias local-debug -keypass android \
+            -dname "CN=And-Mix CI,O=And-Mix,C=SG" \
+            -keyalg RSA -keysize 2048 -validity 10000
+
+      - name: Build debug and release APKs
+        working-directory: stage2/android-gradle
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug assembleRelease
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: and-mix-apks
+          path: |
+            stage2/android-gradle/app/build/outputs/apk/debug/app-debug.apk
+            stage2/android-gradle/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
