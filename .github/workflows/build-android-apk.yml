@@ -1,0 +1,72 @@
+name: Build And-Mix Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "stage2/android-gradle/**"
+      - "stage2/android/**"
+      - ".github/workflows/build-android-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform
+        run: |
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018"
+
+      - name: Download and verify beta47 native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage2/build/apple-schedule stage2/build/hq-resample stage2/build/deps
+          curl --fail --location --retry 3 \
+            "https://github.com/yuanxiaona09/And-Mix/releases/download/v0.6.0-beta47/And-Mix-0.6.0-beta47.apk" \
+            -o /tmp/and-mix-beta47.apk
+          echo "1f43c387ce7f2f1eafd6e9b2076830dd820685cc179c42ed5a8f797a35f87c76  /tmp/and-mix-beta47.apk" | sha256sum --check
+          unzip -p /tmp/and-mix-beta47.apk lib/arm64-v8a/libam_apple_schedule.so > stage2/build/apple-schedule/libam_apple_schedule.so
+          unzip -p /tmp/and-mix-beta47.apk lib/arm64-v8a/libam_hq_resample.so > stage2/build/hq-resample/libam_hq_resample.so
+          file stage2/build/apple-schedule/libam_apple_schedule.so stage2/build/hq-resample/libam_hq_resample.so
+          readelf -h stage2/build/apple-schedule/libam_apple_schedule.so | grep -E "Class:|Machine:"
+          readelf -h stage2/build/hq-resample/libam_hq_resample.so | grep -E "Class:|Machine:"
+
+      - name: Create local signing keystore
+        working-directory: stage2/android-gradle
+        run: |
+          mkdir -p ../build
+          keytool -genkeypair -noprompt -keystore ../build/debug-signing.p12 \
+            -storetype PKCS12 -storepass android -keypass android \
+            -alias local-debug -dname "CN=And-Mix CI, OU=Build, O=And-Mix, C=SG" \
+            -keyalg RSA -keysize 2048 -validity 10000
+
+      - name: Build release APK
+        working-directory: stage2/android-gradle
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: and-mix-release-apk
+          path: stage2/android-gradle/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 7
