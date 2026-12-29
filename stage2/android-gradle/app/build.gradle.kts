@@ -8,7 +8,6 @@ plugins {
 val stageDir = rootDir.parentFile!!
 val legacyAndroidDir = File(stageDir, "android")
 val sharedBuildDir = File(stageDir, "build")
-val depsDir = File(sharedBuildDir, "deps")
 
 val moduleVersionCode = 531
 val moduleVersionName = "0.6.0-beta47"
@@ -151,9 +150,10 @@ tasks.configureEach {
 }
 
 dependencies {
-    compileOnly(files(File(depsDir, "xposed.jar")))
+    // Official libxposed artifacts replace machine-local JAR prerequisites.
+    compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("io.github.libxposed:service:102.0.0")
     compileOnly(files(generatedExoJar))
-    implementation(files(File(depsDir, "xposed-service.jar")))
 
     val couiVersion = "17.0.0"
     implementation("io.github.itoseo:coui:$couiVersion")
