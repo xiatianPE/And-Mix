@@ -1,0 +1,32 @@
+name: Retrieve And-Mix beta47 APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/retrieve-release-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download public release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          curl --fail --location --retry 3 --retry-delay 2 \
+            "https://github.com/yuanxiaona09/And-Mix/releases/download/v0.6.0-beta47/And-Mix-0.6.0-beta47.apk" \
+            --output output/And-Mix-0.6.0-beta47.apk
+          echo "1f43c387ce7f2f1eafd6e9b2076830dd820685cc179c42ed5a8f797a35f87c76  output/And-Mix-0.6.0-beta47.apk" | sha256sum --check
+          unzip -l output/And-Mix-0.6.0-beta47.apk > output/apk-contents.txt
+          ls -lh output
+      - name: Upload APK for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: and-mix-beta47-apk
+          path: output/
+          retention-days: 1
