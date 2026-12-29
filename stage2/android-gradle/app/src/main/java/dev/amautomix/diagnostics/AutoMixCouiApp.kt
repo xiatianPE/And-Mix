@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -532,6 +533,7 @@ private fun SettingsSections(
     colors: CouiPageColors,
 ) {
     val snap = controller.snapshot
+    val context = LocalContext.current
 
     var coreMenuOpen by remember { mutableStateOf(false) }
     var engineMenuOpen by remember { mutableStateOf(false) }
@@ -539,6 +541,9 @@ private fun SettingsSections(
     var bitsMenuOpen by remember { mutableStateOf(false) }
     var volModeMenuOpen by remember { mutableStateOf(false) }
     var fixed0dBDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var bgBatteryDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var bgBatteryDontShowAgain by rememberSaveable { mutableStateOf(false) }
+    var ultrasonicKeepAliveDialogOpen by rememberSaveable { mutableStateOf(false) }
 
     val coreAnchor = rememberCouiMenuAnchor()
 
@@ -871,7 +876,14 @@ private fun SettingsSections(
             dark = dark,
             colors = colors,
             extraTopPadding = true,
-            onCheckedChange = { controller.updateExclusive(it) },
+            onCheckedChange = { wantEnable ->
+                if (wantEnable && controller.shouldPromptBackgroundBattery()) {
+                    bgBatteryDontShowAgain = false
+                    bgBatteryDialogOpen = true
+                } else {
+                    controller.updateExclusive(wantEnable)
+                }
+            },
         )
         Divider()
         Box {
@@ -996,6 +1008,23 @@ private fun SettingsSections(
                 color = colors.summary,
             )
         }
+        Divider()
+        CouiSwitchItem(
+            title = "后台防冻结兼容模式（超声波保活）",
+            summary = "仅在手机系统已对 Apple Music 开启「允许完全后台行为」后仍出现后台冻结无声时再尝试；若出现扬声器异响或其他异常请立即关闭",
+            checked = snap.exclusiveUltrasonicKeepAlive(),
+            enabled = true,
+            dark = dark,
+            colors = colors,
+            extraTopPadding = false,
+            onCheckedChange = { wantEnable ->
+                if (wantEnable) {
+                    ultrasonicKeepAliveDialogOpen = true
+                } else {
+                    controller.updateExclusiveUltrasonicKeepAlive(false)
+                }
+            },
+        )
     }
 
     if (fixed0dBDialogOpen) {
@@ -1035,6 +1064,121 @@ private fun SettingsSections(
                         onClick = {
                             fixed0dBDialogOpen = false
                             controller.updateExclusiveVolMode(ModuleSettings.VOL_MODE_FIXED_0DB)
+                        },
+                        modifier = Modifier.weight(1f),
+                        style = CouiButtonStyle.Primary,
+                    )
+                }
+            }
+        }
+    }
+
+    if (bgBatteryDialogOpen) {
+        Dialog(onDismissRequest = { bgBatteryDialogOpen = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CouiShape(24.dp, 3f))
+                    .background(colors.card)
+                    .padding(20.dp),
+            ) {
+                M3Text(
+                    text = "建议开启完全后台运行",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CouiTheme.colorScheme.accent,
+                )
+                Spacer(Modifier.height(10.dp))
+                M3Text(
+                    text = "检测到 Apple Music 尚未在系统设置中开启「允许完全后台行为 / 电池不优化」。\n\n在 USB DAC 独占模式下，部分系统（如 ColorOS / MIUI 墓碑机制）可能在切到后台约 1 分钟后冻结播放进程导致无声。建议前往系统设置放行 Apple Music 后台运行；若开启后仍偶发冻结，再尝试下方的「后台防冻结兼容模式」。",
+                    fontSize = 13.5.sp,
+                    color = colors.title,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { bgBatteryDontShowAgain = !bgBatteryDontShowAgain },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = bgBatteryDontShowAgain,
+                        onCheckedChange = { bgBatteryDontShowAgain = it },
+                    )
+                    M3Text(
+                        text = "不再提示",
+                        fontSize = 13.5.sp,
+                        color = colors.summary,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CouiButton(
+                        text = "暂不开启，继续独占",
+                        onClick = {
+                            if (bgBatteryDontShowAgain) controller.dismissBackgroundBatteryPrompt()
+                            bgBatteryDialogOpen = false
+                            controller.updateExclusive(true)
+                        },
+                        modifier = Modifier.weight(1f),
+                        style = CouiButtonStyle.Secondary,
+                    )
+                    CouiButton(
+                        text = "去系统设置开启",
+                        onClick = {
+                            if (bgBatteryDontShowAgain) controller.dismissBackgroundBatteryPrompt()
+                            bgBatteryDialogOpen = false
+                            controller.updateExclusive(true)
+                            controller.openAppleMusicAppSettings(context)
+                        },
+                        modifier = Modifier.weight(1f),
+                        style = CouiButtonStyle.Primary,
+                    )
+                }
+            }
+        }
+    }
+
+    if (ultrasonicKeepAliveDialogOpen) {
+        Dialog(onDismissRequest = { ultrasonicKeepAliveDialogOpen = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CouiShape(24.dp, 3f))
+                    .background(colors.card)
+                    .padding(20.dp),
+            ) {
+                M3Text(
+                    text = "后台防冻结兼容模式说明",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CouiTheme.colorScheme.accent,
+                )
+                Spacer(Modifier.height(10.dp))
+                M3Text(
+                    text = "请先在手机「设置 → 应用 → Apple Music → 耗电管理」中开启「允许完全后台行为 / 电池不优化」（并建议在最近任务中加锁）。仅在完成系统设置后后台仍出现冻结无声时，再尝试开启此兼容选项。\n\n• 工作原理：独占播放期间，模块会向手机内置扬声器持续发送人耳不可闻的 24 kHz 极微幅（-60 dBFS）超声波流，用于绕过部分系统（如 ColorOS 墓碑）的 60 秒后台静音检测。\n• 异常提醒：如开启后出现扬声器异响、电流声、发热或其他异常，请立即关闭此开关恢复默认全零静音保活。",
+                    fontSize = 13.5.sp,
+                    color = colors.title,
+                )
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CouiButton(
+                        text = "取消",
+                        onClick = { ultrasonicKeepAliveDialogOpen = false },
+                        modifier = Modifier.weight(1f),
+                        style = CouiButtonStyle.Secondary,
+                    )
+                    CouiButton(
+                        text = "我已知晓，开启",
+                        onClick = {
+                            ultrasonicKeepAliveDialogOpen = false
+                            controller.updateExclusiveUltrasonicKeepAlive(true)
                         },
                         modifier = Modifier.weight(1f),
                         style = CouiButtonStyle.Primary,

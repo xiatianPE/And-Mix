@@ -143,8 +143,11 @@ public final class TahoeExclusiveOutput {
     private final Object keepAliveLock = new Object();
     private volatile AudioTrack keepAliveTrack = null;
     private PowerManager.WakeLock uacWakeLock = null;
-    private boolean keepAlivePlaying = false;
+    private volatile boolean keepAlivePlaying = false;
     private boolean keepAliveSpeakerPinned = false;
+    private volatile boolean ultrasonicKeepAlive = false;
+    private boolean keepAliveTrackIsUltrasonic = false;
+    private byte[] keepAliveUltrasonicChunk = null;
 
     private volatile boolean enabled = false;
     private volatile String preferredBits = "auto";
@@ -208,10 +211,26 @@ public final class TahoeExclusiveOutput {
     }
 
     public void setPolicy(boolean enabled, String outputBits) {
-        setPolicy(enabled, outputBits, this.volumeMode);
+        setPolicy(enabled, outputBits, this.volumeMode, this.ultrasonicKeepAlive);
     }
 
     public void setPolicy(boolean enabled, String outputBits, String volMode) {
+        setPolicy(enabled, outputBits, volMode, this.ultrasonicKeepAlive);
+    }
+
+    public void setPolicy(boolean enabled, String outputBits, String volMode, boolean ultrasonicKeepAlive) {
+        boolean prevUltrasonic = this.ultrasonicKeepAlive;
+        this.ultrasonicKeepAlive = ultrasonicKeepAlive;
+        if (prevUltrasonic != ultrasonicKeepAlive) {
+            boolean wasKeepAlivePlaying;
+            synchronized (keepAliveLock) {
+                wasKeepAlivePlaying = keepAlivePlaying;
+            }
+            releaseKeepAlive();
+            if (wasKeepAlivePlaying && enabled && uacOutput.isOpen()) {
+                setKeepAlivePlaying(true);
+            }
+        }
         String nextBits = (outputBits == null || outputBits.isEmpty()) ? "auto" : outputBits;
         String nextVolMode = normalizeVolMode(volMode);
         this.preferredBits = nextBits;
@@ -1285,6 +1304,7 @@ public final class TahoeExclusiveOutput {
                 buf.position(startPos + actualInBytes);
                 if (writtenFrames > 0) {
                     recordPrimaryFramesWritten(hostTrack, writtenFrames, rate);
+                    feedUltrasonicKeepAliveIfNeeded();
                 }
                 return actualInBytes;
             }
@@ -1314,6 +1334,7 @@ public final class TahoeExclusiveOutput {
             buf.position(startPos + actualInBytes);
             if (writtenFrames > 0) {
                 recordPrimaryFramesWritten(hostTrack, writtenFrames, rate);
+                feedUltrasonicKeepAliveIfNeeded();
             }
             return actualInBytes;
         }
@@ -1856,14 +1877,55 @@ public final class TahoeExclusiveOutput {
         return null;
     }
 
+    private byte[] ensureUltrasonicChunkLocked() {
+        if (keepAliveUltrasonicChunk == null) {
+            // 2048 frames @ 48 kHz mono PCM16 (42.7 ms): alternating +32/-32 LSB
+            // (exact 24 kHz Nyquist, -60 dBFS, zero DC offset, completely inaudible).
+            int frames = 2048;
+            byte[] buf = new byte[frames * 2];
+            for (int i = 0; i < frames; i++) {
+                short sample = (short) ((i & 1) == 0 ? 32 : -32);
+                buf[i * 2] = (byte) (sample & 0xFF);
+                buf[i * 2 + 1] = (byte) ((sample >>> 8) & 0xFF);
+            }
+            keepAliveUltrasonicChunk = buf;
+        }
+        return keepAliveUltrasonicChunk;
+    }
+
+    private void feedUltrasonicKeepAliveIfNeeded() {
+        if (!ultrasonicKeepAlive || !keepAlivePlaying) return;
+        synchronized (keepAliveLock) {
+            AudioTrack t = keepAliveTrack;
+            if (t == null || !keepAlivePlaying || !keepAliveTrackIsUltrasonic) return;
+            byte[] chunk = ensureUltrasonicChunkLocked();
+            INTERNAL_HOST_CALL.set(Boolean.TRUE);
+            try {
+                t.write(chunk, 0, chunk.length, AudioTrack.WRITE_NON_BLOCKING);
+            } catch (Throwable ignored) {
+            } finally {
+                INTERNAL_HOST_CALL.set(Boolean.FALSE);
+            }
+        }
+    }
+
     private void setKeepAlivePlaying(boolean shouldPlay) {
         synchronized (keepAliveLock) {
             if (shouldPlay) {
+                boolean wantUltrasonic = this.ultrasonicKeepAlive;
+                if (keepAliveTrack != null && keepAliveTrackIsUltrasonic != wantUltrasonic) {
+                    AudioTrack old = keepAliveTrack;
+                    keepAliveTrack = null;
+                    keepAlivePlaying = false;
+                    INTERNAL_HOST_CALL.set(Boolean.TRUE);
+                    try { old.pause(); } catch (Throwable ignored) {}
+                    try { old.stop(); } catch (Throwable ignored) {}
+                    try { old.release(); } catch (Throwable ignored) {}
+                    INTERNAL_HOST_CALL.set(Boolean.FALSE);
+                }
                 if (keepAlivePlaying && keepAliveTrack != null) return;
                 if (keepAliveTrack == null) {
                     try {
-                        int frames = 4800; // 100 ms @ 48 kHz mono PCM16 (9.6 KB static buffer)
-                        int bytes = frames * 2;
                         AudioAttributes attrs = new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -1873,43 +1935,73 @@ public final class TahoeExclusiveOutput {
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .build();
-                        AudioTrack t = new AudioTrack.Builder()
-                                .setAudioAttributes(attrs)
-                                .setAudioFormat(fmt)
-                                .setBufferSizeInBytes(bytes)
-                                .setTransferMode(AudioTrack.MODE_STATIC)
-                                .build();
-                        keepAliveTrack = t;
                         AudioDeviceInfo speaker = findBuiltinSpeakerDevice();
-                        byte[] zeros = new byte[bytes];
-                        INTERNAL_HOST_CALL.set(Boolean.TRUE);
-                        try {
-                            // Pin the silent keep-alive track to the built-in speaker so
-                            // AudioFlinger never routes it to the USB DAC whose kernel
-                            // snd-usb-audio driver was detached by usbdevfs (which stalls
-                            // the USB MixerThread and lets ColorOS Hans / cgroup freezer
-                            // freeze Apple Music in the background).
-                            keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
-                            t.write(zeros, 0, zeros.length);
-                            t.setLoopPoints(0, frames, -1);
-                            // Non-zero track gain passes OEM volume==0 silent filters while
-                            // 100% zero PCM guarantees absolute silence with zero pop/hiss.
-                            t.setVolume(0.01f);
-                        } finally {
-                            INTERNAL_HOST_CALL.set(Boolean.FALSE);
+                        if (wantUltrasonic) {
+                            int minBytes = AudioTrack.getMinBufferSize(
+                                    48_000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                            int bytes = Math.max(Math.max(minBytes, 0), 9600 * 2); // >= 200 ms stream buffer
+                            AudioTrack t = new AudioTrack.Builder()
+                                    .setAudioAttributes(attrs)
+                                    .setAudioFormat(fmt)
+                                    .setBufferSizeInBytes(bytes)
+                                    .setTransferMode(AudioTrack.MODE_STREAM)
+                                    .build();
+                            keepAliveTrack = t;
+                            keepAliveTrackIsUltrasonic = true;
+                            byte[] chunk = ensureUltrasonicChunkLocked();
+                            INTERNAL_HOST_CALL.set(Boolean.TRUE);
+                            try {
+                                keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
+                                t.setVolume(0.5f);
+                                t.write(chunk, 0, chunk.length, AudioTrack.WRITE_NON_BLOCKING);
+                            } finally {
+                                INTERNAL_HOST_CALL.set(Boolean.FALSE);
+                            }
+                        } else {
+                            int frames = 4800; // 100 ms @ 48 kHz mono PCM16 (9.6 KB static buffer)
+                            int bytes = frames * 2;
+                            AudioTrack t = new AudioTrack.Builder()
+                                    .setAudioAttributes(attrs)
+                                    .setAudioFormat(fmt)
+                                    .setBufferSizeInBytes(bytes)
+                                    .setTransferMode(AudioTrack.MODE_STATIC)
+                                    .build();
+                            keepAliveTrack = t;
+                            keepAliveTrackIsUltrasonic = false;
+                            byte[] zeros = new byte[bytes];
+                            INTERNAL_HOST_CALL.set(Boolean.TRUE);
+                            try {
+                                // Pin the silent keep-alive track to the built-in speaker so
+                                // AudioFlinger never routes it to the USB DAC whose kernel
+                                // snd-usb-audio driver was detached by usbdevfs (which stalls
+                                // the USB MixerThread and lets ColorOS Hans / cgroup freezer
+                                // freeze Apple Music in the background).
+                                keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
+                                t.write(zeros, 0, zeros.length);
+                                t.setLoopPoints(0, frames, -1);
+                                // Non-zero track gain passes OEM volume==0 silent filters while
+                                // 100% zero PCM guarantees absolute silence with zero pop/hiss.
+                                t.setVolume(0.01f);
+                            } finally {
+                                INTERNAL_HOST_CALL.set(Boolean.FALSE);
+                            }
                         }
                     } catch (Throwable failure) {
                         keepAliveTrack = null;
+                        keepAliveTrackIsUltrasonic = false;
                         emit("tahoe-exclusive-keepalive-error stage=create reason="
                                 + failure.getClass().getSimpleName());
                     }
                 }
+                int routedType = -1;
                 if (keepAliveTrack != null) {
                     INTERNAL_HOST_CALL.set(Boolean.TRUE);
                     try {
                         if (keepAliveTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                             keepAliveTrack.play();
                         }
+                        AudioDeviceInfo routed = keepAliveTrack.getRoutedDevice();
+                        if (routed != null) routedType = routed.getType();
                         keepAlivePlaying = true;
                     } catch (Throwable ignored) {
                     } finally {
@@ -1917,8 +2009,11 @@ public final class TahoeExclusiveOutput {
                     }
                 }
                 boolean wlHeld = acquireWakeLockLocked();
-                emit("tahoe-exclusive-keepalive state=playing wakelock=" + wlHeld
-                        + " speakerPinned=" + keepAliveSpeakerPinned);
+                emit("tahoe-exclusive-keepalive state=playing mode="
+                        + (keepAliveTrackIsUltrasonic ? "ultrasonic-stream" : "static-zero")
+                        + " wakelock=" + wlHeld
+                        + " speakerPinned=" + keepAliveSpeakerPinned
+                        + " routedType=" + routedType);
             } else {
                 if (keepAliveTrack != null && keepAlivePlaying) {
                     INTERNAL_HOST_CALL.set(Boolean.TRUE);

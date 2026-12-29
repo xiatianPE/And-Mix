@@ -14,8 +14,10 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -285,6 +287,7 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             mode,
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }
@@ -302,6 +305,7 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }
@@ -320,8 +324,50 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
+    }
+
+    fun updateExclusiveUltrasonicKeepAlive(enabled: Boolean) {
+        val next = ModuleSettings.Snapshot(
+            snapshot.autoMix(),
+            snapshot.hqResample(),
+            effectiveExclusive,
+            snapshot.presetRate(),
+            snapshot.exclusiveRate(),
+            snapshot.outputBits(),
+            snapshot.resampleEngine(),
+            coreVolMode,
+            snapshot.autoMixMode(),
+            System.currentTimeMillis(),
+            enabled,
+        )
+        commitSnapshot(next)
+    }
+
+    fun isAppleMusicIgnoringBatteryOptimizations(): Boolean {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isIgnoringBatteryOptimizations("com.apple.android.music") }.getOrDefault(true)
+    }
+
+    fun shouldPromptBackgroundBattery(): Boolean {
+        if (preferences.getBoolean("dismiss_exclusive_bg_prompt", false)) return false
+        return !isAppleMusicIgnoringBatteryOptimizations()
+    }
+
+    fun dismissBackgroundBatteryPrompt() {
+        preferences.edit().putBoolean("dismiss_exclusive_bg_prompt", true).apply()
+    }
+
+    fun openAppleMusicAppSettings(context: Context) {
+        runCatching {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", "com.apple.android.music", null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
     }
 
     fun updateExclusiveVolMode(mode: String) {
@@ -348,6 +394,7 @@ class AutoMixUiController(private val appContext: Context) {
             effective,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }
@@ -407,6 +454,7 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }
@@ -423,6 +471,7 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }
@@ -439,6 +488,7 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
+            snapshot.exclusiveUltrasonicKeepAlive(),
         )
         commitSnapshot(next)
     }

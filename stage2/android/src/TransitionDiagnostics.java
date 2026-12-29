@@ -2285,7 +2285,8 @@ public final class TransitionDiagnostics extends XposedModule {
     private void applyHqResamplePolicy(android.content.Context context, ModuleSettings.Snapshot snap) {
         if (snap == null) return;
         exclusiveOutput.attach(context);
-        exclusiveOutput.setPolicy(snap.exclusive(), snap.outputBits(), snap.exclusiveVolMode());
+        exclusiveOutput.setPolicy(snap.exclusive(), snap.outputBits(), snap.exclusiveVolMode(),
+                snap.exclusiveUltrasonicKeepAlive());
         boolean effectiveAutoMix = isAutoMixEffectivelyEnabled(snap);
         boolean hqLockedByTransition = snap.exclusive() && (effectiveAutoMix || nativeCrossFadeEnabled);
         boolean effectiveHq = snap.hqResample() || hqLockedByTransition;

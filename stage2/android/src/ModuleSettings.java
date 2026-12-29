@@ -22,6 +22,7 @@ public final class ModuleSettings {
     public static final String OUTPUT_BITS = "output_bits";
     public static final String RESAMPLE_ENGINE = "resample_engine";
     public static final String EXCLUSIVE_VOL_MODE = "exclusive_vol_mode";
+    public static final String EXCLUSIVE_ULTRASONIC_KEEPALIVE = "exclusive_ultrasonic_keepalive";
     public static final String ENGINE_SOXR = "soxr";
     public static final String ENGINE_KAISER = "kaiser";
     public static final String VOL_MODE_HARDWARE = "hardware";
@@ -69,7 +70,8 @@ public final class ModuleSettings {
     public record Snapshot(boolean autoMix, boolean hqResample, boolean exclusive,
                            int presetRate, int exclusiveRate, String outputBits,
                            String resampleEngine, String exclusiveVolMode,
-                           String autoMixMode, long updatedAt) {
+                           String autoMixMode, long updatedAt,
+                           boolean exclusiveUltrasonicKeepAlive) {
         public Snapshot {
             if (MODE_NATIVE.equalsIgnoreCase(autoMixMode)) {
                 autoMixMode = MODE_NATIVE;
@@ -97,9 +99,17 @@ public final class ModuleSettings {
         public Snapshot(boolean autoMix, boolean hqResample, boolean exclusive,
                         int presetRate, int exclusiveRate, String outputBits,
                         String resampleEngine, String exclusiveVolMode,
+                        String autoMixMode, long updatedAt) {
+            this(autoMix, hqResample, exclusive, presetRate, exclusiveRate, outputBits,
+                    resampleEngine, exclusiveVolMode, autoMixMode, updatedAt, false);
+        }
+
+        public Snapshot(boolean autoMix, boolean hqResample, boolean exclusive,
+                        int presetRate, int exclusiveRate, String outputBits,
+                        String resampleEngine, String exclusiveVolMode,
                         String autoMixMode) {
             this(autoMix, hqResample, exclusive, presetRate, exclusiveRate, outputBits,
-                    resampleEngine, exclusiveVolMode, autoMixMode, 0L);
+                    resampleEngine, exclusiveVolMode, autoMixMode, 0L, false);
         }
 
         public Snapshot(boolean autoMix, boolean hqResample, boolean exclusive,
@@ -140,12 +150,20 @@ public final class ModuleSettings {
 
         public Snapshot withExclusive(boolean nextExclusive) {
             return new Snapshot(autoMix, hqResample, nextExclusive,
-                    presetRate, exclusiveRate, outputBits, resampleEngine, exclusiveVolMode, autoMixMode, updatedAt);
+                    presetRate, exclusiveRate, outputBits, resampleEngine, exclusiveVolMode, autoMixMode, updatedAt,
+                    exclusiveUltrasonicKeepAlive);
         }
 
         public Snapshot withUpdatedAt(long ts) {
             return new Snapshot(autoMix, hqResample, exclusive,
-                    presetRate, exclusiveRate, outputBits, resampleEngine, exclusiveVolMode, autoMixMode, ts);
+                    presetRate, exclusiveRate, outputBits, resampleEngine, exclusiveVolMode, autoMixMode, ts,
+                    exclusiveUltrasonicKeepAlive);
+        }
+
+        public Snapshot withExclusiveUltrasonicKeepAlive(boolean enabled) {
+            return new Snapshot(autoMix, hqResample, exclusive,
+                    presetRate, exclusiveRate, outputBits, resampleEngine, exclusiveVolMode, autoMixMode, updatedAt,
+                    enabled);
         }
 
         public Snapshot touch() {
@@ -194,7 +212,8 @@ public final class ModuleSettings {
                 preferences.getString(RESAMPLE_ENGINE, ENGINE_SOXR),
                 preferences.getString(EXCLUSIVE_VOL_MODE, VOL_MODE_HARDWARE),
                 mode,
-                ts);
+                ts,
+                preferences.getBoolean(EXCLUSIVE_ULTRASONIC_KEEPALIVE, false));
     }
 
     public static void write(SharedPreferences preferences, Snapshot snapshot) {
@@ -209,6 +228,7 @@ public final class ModuleSettings {
                 .putString(OUTPUT_BITS, snapshot.outputBits())
                 .putString(RESAMPLE_ENGINE, snapshot.resampleEngine())
                 .putString(EXCLUSIVE_VOL_MODE, snapshot.exclusiveVolMode())
+                .putBoolean(EXCLUSIVE_ULTRASONIC_KEEPALIVE, snapshot.exclusiveUltrasonicKeepAlive())
                 .putLong(UPDATED_AT, snapshot.updatedAt())
                 .apply();
     }
@@ -223,12 +243,13 @@ public final class ModuleSettings {
                 + ";" + OUTPUT_BITS + "=" + snapshot.outputBits()
                 + ";" + RESAMPLE_ENGINE + "=" + snapshot.resampleEngine()
                 + ";" + EXCLUSIVE_VOL_MODE + "=" + snapshot.exclusiveVolMode()
+                + ";" + EXCLUSIVE_ULTRASONIC_KEEPALIVE + "=" + (snapshot.exclusiveUltrasonicKeepAlive() ? "1" : "0")
                 + ";" + UPDATED_AT + "=" + snapshot.updatedAt();
     }
 
     public static Snapshot parse(String value) {
         if (value == null || value.isEmpty()) return null;
-        boolean autoMix = false, hq = false, exclusive = false;
+        boolean autoMix = false, hq = false, exclusive = false, ultrasonicKeepAlive = false;
         int preset = RATE_AUTO, exclusiveRate = FeatureSwitches.DEFAULT_EXCLUSIVE_RATE;
         String bits = "auto";
         String engine = ENGINE_SOXR;
@@ -251,11 +272,12 @@ public final class ModuleSettings {
                 case OUTPUT_BITS -> { bits = raw; sawAny = true; }
                 case RESAMPLE_ENGINE -> { engine = raw; sawAny = true; }
                 case EXCLUSIVE_VOL_MODE -> { volMode = raw; sawAny = true; }
+                case EXCLUSIVE_ULTRASONIC_KEEPALIVE -> { ultrasonicKeepAlive = "1".equals(raw); sawAny = true; }
                 case UPDATED_AT -> { updatedAt = parseLong(raw, 0L); sawAny = true; }
                 default -> { }
             }
         }
-        return sawAny ? new Snapshot(autoMix, hq, exclusive, preset, exclusiveRate, bits, engine, volMode, mode, updatedAt) : null;
+        return sawAny ? new Snapshot(autoMix, hq, exclusive, preset, exclusiveRate, bits, engine, volMode, mode, updatedAt, ultrasonicKeepAlive) : null;
     }
 
     /** Reads through the exported provider; returns null when unavailable. */
@@ -387,6 +409,7 @@ public final class ModuleSettings {
         bundle.putString(OUTPUT_BITS, snapshot.outputBits());
         bundle.putString(RESAMPLE_ENGINE, snapshot.resampleEngine());
         bundle.putString(EXCLUSIVE_VOL_MODE, snapshot.exclusiveVolMode());
+        bundle.putBoolean(EXCLUSIVE_ULTRASONIC_KEEPALIVE, snapshot.exclusiveUltrasonicKeepAlive());
         bundle.putLong(UPDATED_AT, snapshot.updatedAt());
         return bundle;
     }
@@ -402,7 +425,8 @@ public final class ModuleSettings {
                 bundle.getString(RESAMPLE_ENGINE, ENGINE_SOXR),
                 bundle.getString(EXCLUSIVE_VOL_MODE, VOL_MODE_HARDWARE),
                 bundle.getString(AUTO_MIX_MODE, null),
-                bundle.getLong(UPDATED_AT, 0L));
+                bundle.getLong(UPDATED_AT, 0L),
+                bundle.getBoolean(EXCLUSIVE_ULTRASONIC_KEEPALIVE, false));
     }
 
     public static void broadcast(Context context, Snapshot snapshot) {
@@ -423,6 +447,7 @@ public final class ModuleSettings {
         intent.putExtra(OUTPUT_BITS, snapshot.outputBits());
         intent.putExtra(RESAMPLE_ENGINE, snapshot.resampleEngine());
         intent.putExtra(EXCLUSIVE_VOL_MODE, snapshot.exclusiveVolMode());
+        intent.putExtra(EXCLUSIVE_ULTRASONIC_KEEPALIVE, snapshot.exclusiveUltrasonicKeepAlive());
         intent.putExtra(UPDATED_AT, snapshot.updatedAt());
     }
 
@@ -437,7 +462,8 @@ public final class ModuleSettings {
                 intent.getStringExtra(RESAMPLE_ENGINE),
                 intent.getStringExtra(EXCLUSIVE_VOL_MODE),
                 intent.getStringExtra(AUTO_MIX_MODE),
-                intent.getLongExtra(UPDATED_AT, 0L));
+                intent.getLongExtra(UPDATED_AT, 0L),
+                intent.getBooleanExtra(EXCLUSIVE_ULTRASONIC_KEEPALIVE, false));
     }
 
     public static String rateName(int rate) {
